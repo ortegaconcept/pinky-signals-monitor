@@ -531,7 +531,7 @@ async def monitor_loop(run_seconds: int = 85800) -> None:
     secrets=[secrets_ref],
     schedule=modal.Period(seconds=86100),
     timeout=86400,
-    retries=modal.Retries(max_retries=5, initial_delay=5, backoff_coefficient=2, max_delay=300),
+    retries=modal.Retries(max_retries=5, initial_delay=5, backoff_coefficient=2, max_delay=60),
     max_containers=1,
 )
 def monitor() -> None:
