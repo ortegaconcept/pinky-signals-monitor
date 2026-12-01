@@ -1,0 +1,65 @@
+name: Pinky Signals Modal
+
+on:
+  workflow_dispatch:
+    inputs:
+      task:
+        description: What to run
+        required: true
+        type: choice
+        options:
+          - deriv_probe
+          - deploy_monitor
+      deriv_symbol:
+        description: Deriv symbol for the connectivity probe
+        required: false
+        default: R_10
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pinky-signals-modal
+  cancel-in-progress: false
+
+jobs:
+  modal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+      MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+      MODAL_ENVIRONMENT: main
+    steps:
+      - name: Check out monitor source
+        uses: actions/checkout@v6
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install monitor dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r modal/requirements.txt
+
+      - name: Verify Modal credentials are configured
+        run: |
+          test -n "$MODAL_TOKEN_ID"
+          test -n "$MODAL_TOKEN_SECRET"
+
+      - name: Probe Deriv history and live ticks
+        if: ${{ inputs.task == 'deriv_probe' }}
+        env:
+          DERIV_TEST_SYMBOL: ${{ inputs.deriv_symbol }}
+        run: modal run modal/monitor.py --test-deriv-symbol "$DERIV_TEST_SYMBOL"
+
+      - name: Deploy scheduled monitor
+        if: ${{ inputs.task == 'deploy_monitor' }}
+        run: modal deploy modal/monitor.py
+
+      - name: Start the first monitor run
+        if: ${{ inputs.task == 'deploy_monitor' }}
+        run: modal run modal/monitor.py
