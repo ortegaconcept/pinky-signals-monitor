@@ -15,6 +15,7 @@ import aiohttp
 import modal
 
 APP_NAME = "pinky-signals-monitor"
+DERIV_PUBLIC_WS_URL = "wss://api.derivws.com/trading/v1/options/ws/public"
 API_TIMEOUT = aiohttp.ClientTimeout(total=20, connect=8)
 LOG = logging.getLogger("pinky_signals_monitor")
 
@@ -134,7 +135,7 @@ async def request_active_symbols(ws: aiohttp.ClientWebSocketResponse) -> set[str
 
 async def active_symbols(session: aiohttp.ClientSession) -> set[str]:
     """Short-lived catalogue check used by the one-shot Deriv connectivity probe."""
-    url = f"wss://ws.derivws.com/websockets/v3?app_id={os.environ.get('DERIV_APP_ID', '1089')}"
+    url = DERIV_PUBLIC_WS_URL
     async with session.ws_connect(url, heartbeat=25, receive_timeout=30) as ws:
         return await request_active_symbols(ws)
 
@@ -203,7 +204,7 @@ async def probe_deriv(symbol: str, seconds: int = 12) -> dict:
         available = await active_symbols(session)
         if symbol not in available:
             return {"connected": True, "symbol_active": False, "symbol": symbol, "active_symbol_count": len(available)}
-        url = f"wss://ws.derivws.com/websockets/v3?app_id={os.environ.get('DERIV_APP_ID', '1089')}"
+        url = DERIV_PUBLIC_WS_URL
         async with session.ws_connect(url, heartbeat=25, receive_timeout=20) as ws:
             candles = await fetch_candle_history(ws, symbol, 30, 60)
             await ws.send_json({"ticks": symbol, "subscribe": 1, "req_id": secrets.randbelow(1_000_000_000) + 1})
@@ -320,7 +321,7 @@ async def market_stream(
     state_by_id: dict[int, dict],
 ) -> None:
     """Monitor every enabled market through one shared Deriv WebSocket."""
-    ws_url = f"wss://ws.derivws.com/websockets/v3?app_id={os.environ.get('DERIV_APP_ID', '1089')}"
+    ws_url = DERIV_PUBLIC_WS_URL
     backoff = 2
     while True:
         started = time.monotonic()
@@ -551,7 +552,10 @@ def test_phone_notification(user_id: int) -> dict:
 
 @app.function(image=image, secrets=[secrets_ref], timeout=60, retries=modal.Retries(max_retries=1))
 def test_deriv_connection(symbol: str) -> dict:
-    return asyncio.run(probe_deriv(symbol))
+    try:
+        return asyncio.run(probe_deriv(symbol))
+    except aiohttp.WSServerHandshakeError as exc:
+        raise RuntimeError(f"Deriv public WebSocket handshake failed (HTTP {exc.status}).") from None
 
 
 @app.function(image=image, secrets=[secrets_ref], timeout=120, retries=modal.Retries(max_retries=3))
