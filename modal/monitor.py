@@ -16,7 +16,9 @@ import modal
 
 APP_NAME = "pinky-signals-monitor"
 DERIV_PUBLIC_WS_URL = "wss://api.derivws.com/trading/v1/options/ws/public"
-API_TIMEOUT = aiohttp.ClientTimeout(total=20, connect=8)
+API_TIMEOUT = aiohttp.ClientTimeout(total=30, connect=15, sock_read=20)
+API_RETRYABLE_STATUS = frozenset({408, 425, 429, 500, 502, 503, 504})
+API_MAX_ATTEMPTS = 3
 LOG = logging.getLogger("pinky_signals_monitor")
 
 
@@ -37,11 +39,54 @@ class Api:
 
     async def request(self, action: str, method: str = "GET", payload: dict | None = None, params: dict | None = None) -> dict:
         url = f"{api_base()}/api.php?action={action}"
-        async with self.session.request(method, url, headers=self.headers, json=payload, params=params) as response:
-            body = await response.json(content_type=None)
-            if response.status >= 400 or not body.get("ok"):
-                raise RuntimeError(f"Signals API {action} returned HTTP {response.status}: {body.get('error', 'unknown error')}")
-            return body
+        # The restart probe intentionally increments a counter on every call; do not
+        # retry it here because Modal's retry is the behavior under test.
+        max_attempts = 1 if action == "worker_restart_probe" else API_MAX_ATTEMPTS
+        for attempt in range(1, max_attempts + 1):
+            try:
+                async with self.session.request(method, url, headers=self.headers, json=payload, params=params) as response:
+                    status = response.status
+                    content_type = response.headers.get("Content-Type", "unknown")
+                    raw_body = await response.text()
+                    try:
+                        body = json.loads(raw_body) if raw_body.strip() else None
+                    except json.JSONDecodeError:
+                        body = None
+
+                    retryable = (
+                        status in API_RETRYABLE_STATUS
+                        or status >= 500
+                        or (200 <= status < 300 and not isinstance(body, dict))
+                    )
+                    if retryable and attempt < max_attempts:
+                        LOG.warning(
+                            "Transient Signals API response for %s (HTTP %s, attempt %s/%s, content-type=%s)",
+                            action, status, attempt, max_attempts, content_type,
+                        )
+                        await asyncio.sleep(min(0.5 * (2 ** (attempt - 1)) + secrets.randbelow(500) / 1000, 4))
+                        continue
+
+                    if not isinstance(body, dict):
+                        raise RuntimeError(
+                            f"Signals API {action} returned a non-JSON response (HTTP {status}, content-type={content_type})"
+                        )
+                    if status >= 400 or not body.get("ok"):
+                        raise RuntimeError(
+                            f"Signals API {action} returned HTTP {status}: {body.get('error', 'unknown error')}"
+                        )
+                    return body
+            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                if attempt < max_attempts:
+                    LOG.warning(
+                        "Transient Signals API transport failure for %s (attempt %s/%s, %s)",
+                        action, attempt, max_attempts, type(exc).__name__,
+                    )
+                    await asyncio.sleep(min(0.5 * (2 ** (attempt - 1)) + secrets.randbelow(500) / 1000, 4))
+                    continue
+                raise RuntimeError(
+                    f"Signals API {action} failed after {max_attempts} attempts ({type(exc).__name__})"
+                ) from exc
+        raise RuntimeError(f"Signals API {action} failed without a response")
 
 
 def analyze(candles: list[dict[str, float]], price: float, strength: int, zone_multiplier: float) -> dict[str, Any]:
