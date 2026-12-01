@@ -326,6 +326,13 @@ async def load_candle_histories(
     return histories, errors
 
 
+async def keep_deriv_alive(ws: aiohttp.ClientWebSocketResponse) -> None:
+    """Send Deriv's application-level ping on the shared public socket."""
+    while not ws.closed:
+        await asyncio.sleep(30)
+        await ws.send_json({"ping": 1, "req_id": secrets.randbelow(1_000_000_000) + 1})
+
+
 async def market_stream(
     session: aiohttp.ClientSession,
     api: Api,
@@ -377,6 +384,7 @@ async def market_stream(
                     "ticks": list(active.keys()), "subscribe": 1,
                     "req_id": secrets.randbelow(1_000_000_000) + 1,
                 })
+                LOG.info("Subscribed to live ticks for %d of %d enabled instruments", len(active), len(candidates))
                 backoff = 2
                 signal_tasks: set[asyncio.Task] = set()
 
@@ -391,69 +399,78 @@ async def market_stream(
                     task.add_done_callback(signal_tasks.discard)
                     task.add_done_callback(log_signal_failure)
 
-                while True:
-                    message = await ws.receive()
-                    if message.type != aiohttp.WSMsgType.TEXT:
-                        if message.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
-                            raise RuntimeError("Deriv shared tick stream disconnected.")
-                        continue
-                    response = json.loads(message.data)
-                    if response.get("error"):
-                        raise RuntimeError(str(response["error"].get("message", "Deriv shared tick stream error")))
-                    tick = response.get("tick")
-                    if not isinstance(tick, dict) or tick.get("quote") is None or tick.get("epoch") is None:
-                        continue
-                    symbol = str(tick.get("symbol") or "")
-                    instrument = active.get(symbol)
-                    if instrument is None:
-                        continue
-                    instrument_id = int(instrument["id"])
-                    timeframe = int(instrument.get("timeframe_seconds") or 300)
-                    count = int(instrument.get("lookback_candles") or 120)
-                    strength = int(instrument.get("swing_strength") or 3)
-                    zone_multiplier = float(instrument.get("zone_atr_multiplier") or 0.25)
-                    track = runtime[symbol]
-                    candles = track["candles"]
-                    price, epoch = float(tick["quote"]), int(tick["epoch"])
-                    candle_epoch = epoch - (epoch % timeframe)
-                    if candles and int(candles[-1]["epoch"]) == candle_epoch:
-                        current = candles[-1]
-                        current["high"] = max(float(current["high"]), price)
-                        current["low"] = min(float(current["low"]), price)
-                        current["close"] = price
-                    else:
-                        candles.append({"epoch": candle_epoch, "open": price, "high": price, "low": price, "close": price})
-                        track["candles"] = candles[-max(count, 40):]
+                first_tick_symbols: set[str] = set()
+                keepalive_task = asyncio.create_task(keep_deriv_alive(ws), name="deriv-app-ping")
+                try:
+                    while True:
+                        message = await ws.receive()
+                        if message.type != aiohttp.WSMsgType.TEXT:
+                            if message.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
+                                raise RuntimeError("Deriv shared tick stream disconnected.")
+                            continue
+                        response = json.loads(message.data)
+                        if response.get("error"):
+                            raise RuntimeError(str(response["error"].get("message", "Deriv shared tick stream error")))
+                        tick = response.get("tick")
+                        if not isinstance(tick, dict) or tick.get("quote") is None or tick.get("epoch") is None:
+                            continue
+                        symbol = str(tick.get("symbol") or "")
+                        instrument = active.get(symbol)
+                        if instrument is None:
+                            continue
+                        if symbol not in first_tick_symbols:
+                            first_tick_symbols.add(symbol)
+                            LOG.info("Received first live Deriv tick for %s", symbol)
+                        instrument_id = int(instrument["id"])
+                        timeframe = int(instrument.get("timeframe_seconds") or 300)
+                        count = int(instrument.get("lookback_candles") or 120)
+                        strength = int(instrument.get("swing_strength") or 3)
+                        zone_multiplier = float(instrument.get("zone_atr_multiplier") or 0.25)
+                        track = runtime[symbol]
                         candles = track["candles"]
+                        price, epoch = float(tick["quote"]), int(tick["epoch"])
+                        candle_epoch = epoch - (epoch % timeframe)
+                        if candles and int(candles[-1]["epoch"]) == candle_epoch:
+                            current = candles[-1]
+                            current["high"] = max(float(current["high"]), price)
+                            current["low"] = min(float(current["low"]), price)
+                            current["close"] = price
+                        else:
+                            candles.append({"epoch": candle_epoch, "open": price, "high": price, "low": price, "close": price})
+                            track["candles"] = candles[-max(count, 40):]
+                            candles = track["candles"]
 
-                    summary = analyze(candles, price, strength, zone_multiplier)
-                    state_by_id[instrument_id].update({
-                        "instrument_id": instrument_id, "symbol": symbol, "status": "connected", "price": price,
-                        "price_time": mysql_datetime(epoch), "bias": summary["bias"], "bias_reason": summary["reason"],
-                        "major_high": summary["major_high"], "major_low": summary["major_low"],
-                        "upper_zone": summary["upper_zone"], "lower_zone": summary["lower_zone"],
-                        "atr": summary["atr"], "last_error": None,
-                    })
-                    if track["last_bias"] is not None and summary["bias"] != track["last_bias"]:
-                        queue_signal(instrument, candle_epoch, "bias_change", summary["bias"], price, None,
-                            f"Confirmed market structure changed to {summary['bias']} favored. {summary['reason']}")
-                    track["last_bias"] = summary["bias"]
-                    near = summary["near"]
-                    if near:
-                        level = summary["major_high"] if near == "near_major_high" else summary["major_low"]
-                        zone_key = (near, level)
-                        if zone_key != track["latched_zone"]:
-                            direction = "major high" if near == "near_major_high" else "major low"
-                            message_text = (
-                                f"{instrument['display_name']} price is approaching its confirmed {direction} zone. "
-                                f"Bias: {summary['bias']} favored. Current price {price_text(price)}; "
-                                f"major high {price_text(summary['major_high'])}; major low {price_text(summary['major_low'])}. "
-                                "This is a market-structure alert, not a trade instruction."
-                            )
-                            queue_signal(instrument, candle_epoch, near, summary["bias"], price, level, message_text)
-                            track["latched_zone"] = zone_key
-                    else:
-                        track["latched_zone"] = None
+                        summary = analyze(candles, price, strength, zone_multiplier)
+                        state_by_id[instrument_id].update({
+                            "instrument_id": instrument_id, "symbol": symbol, "status": "connected", "price": price,
+                            "price_time": mysql_datetime(epoch), "bias": summary["bias"], "bias_reason": summary["reason"],
+                            "major_high": summary["major_high"], "major_low": summary["major_low"],
+                            "upper_zone": summary["upper_zone"], "lower_zone": summary["lower_zone"],
+                            "atr": summary["atr"], "last_error": None,
+                        })
+                        if track["last_bias"] is not None and summary["bias"] != track["last_bias"]:
+                            queue_signal(instrument, candle_epoch, "bias_change", summary["bias"], price, None,
+                                f"Confirmed market structure changed to {summary['bias']} favored. {summary['reason']}")
+                        track["last_bias"] = summary["bias"]
+                        near = summary["near"]
+                        if near:
+                            level = summary["major_high"] if near == "near_major_high" else summary["major_low"]
+                            zone_key = (near, level)
+                            if zone_key != track["latched_zone"]:
+                                direction = "major high" if near == "near_major_high" else "major low"
+                                message_text = (
+                                    f"{instrument['display_name']} price is approaching its confirmed {direction} zone. "
+                                    f"Bias: {summary['bias']} favored. Current price {price_text(price)}; "
+                                    f"major high {price_text(summary['major_high'])}; major low {price_text(summary['major_low'])}. "
+                                    "This is a market-structure alert, not a trade instruction."
+                                )
+                                queue_signal(instrument, candle_epoch, near, summary["bias"], price, level, message_text)
+                                track["latched_zone"] = zone_key
+                        else:
+                            track["latched_zone"] = None
+                finally:
+                    keepalive_task.cancel()
+                    await asyncio.gather(keepalive_task, return_exceptions=True)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
