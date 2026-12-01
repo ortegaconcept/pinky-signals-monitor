@@ -130,7 +130,19 @@ async def request_active_symbols(ws: aiohttp.ClientWebSocketResponse) -> set[str
             raise RuntimeError(str(data["error"].get("message", "active_symbols failed")))
         if data.get("req_id") != req_id:
             continue
-        return {str(item.get("symbol", "")) for item in data.get("active_symbols", []) if item.get("symbol")}
+        items = data.get("active_symbols")
+        if not isinstance(items, list):
+            fields = ", ".join(sorted(str(key) for key in data))
+            raise RuntimeError(f"Deriv active_symbols response had no symbol list (fields: {fields}).")
+        symbols = {
+            str(item.get("underlying_symbol") or item.get("symbol") or "")
+            for item in items if isinstance(item, dict)
+        }
+        symbols.discard("")
+        if not symbols:
+            fields = ", ".join(sorted(str(key) for key in data))
+            raise RuntimeError(f"Deriv active_symbols returned no usable symbols (fields: {fields}).")
+        return symbols
 
 
 async def active_symbols(session: aiohttp.ClientSession) -> set[str]:
