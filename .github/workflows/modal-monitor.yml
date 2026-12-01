@@ -10,10 +10,17 @@ on:
         options:
           - deriv_probe
           - deploy_monitor
+          - test_phone_notification
+          - forced_restart_probe
       deriv_symbol:
         description: Deriv symbol for the connectivity probe
         required: false
         default: R_10
+        type: string
+      test_user_id:
+        description: User ID receiving the test push
+        required: false
+        default: "1"
         type: string
 
 permissions:
@@ -55,6 +62,16 @@ jobs:
         env:
           DERIV_TEST_SYMBOL: ${{ inputs.deriv_symbol }}
         run: modal run modal/monitor.py --test-deriv-symbol "$DERIV_TEST_SYMBOL"
+
+      - name: Test phone notification
+        if: ${{ inputs.task == 'test_phone_notification' }}
+        env:
+          PINKY_TEST_USER_ID: ${{ inputs.test_user_id }}
+        run: modal run modal/monitor.py --test-user-id "$PINKY_TEST_USER_ID"
+
+      - name: Verify forced-restart recovery
+        if: ${{ inputs.task == 'forced_restart_probe' }}
+        run: modal run modal/monitor.py --probe-restart
 
       - name: Deploy scheduled monitor
         if: ${{ inputs.task == 'deploy_monitor' }}
