@@ -590,7 +590,8 @@ async def monitor_loop(run_seconds: int = 85800) -> None:
                     )})
                 if payload:
                     try:
-                        await api.request("worker_heartbeat", "POST", {"items": payload})
+                        saved = await api.request("worker_heartbeat", "POST", {"items": payload})
+                        LOG.info("Heartbeat saved for %s/%s enabled instruments", saved.get("saved", 0), len(payload))
                     except Exception:
                         LOG.exception("Heartbeat could not be saved")
                 last_heartbeat = now
