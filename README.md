@@ -9,7 +9,7 @@ Use the `ortegaconcept` workspace and the `main` environment. The Modal app is n
 Create that Secret in the Modal dashboard before running the Deriv probe. For the probe, set:
 
 - `SIGNALS_API_BASE_URL=https://signals.pinky.ng`
-- `DERIV_APP_ID=1089` for the first connectivity check, or use the registered Deriv app ID
+- The monitor uses Deriv’s public market-data WebSocket and does not require a Deriv app ID or account token. `DERIV_APP_ID`, if present from an earlier setup, is ignored.
 
 The Deriv-only probe does not call the Pinky Signals API, so it does not need `WORKER_TOKEN`.
 
