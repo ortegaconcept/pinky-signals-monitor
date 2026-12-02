@@ -50,7 +50,9 @@ class Api:
         }
 
     async def request(self, action: str, method: str = "GET", payload: dict | None = None, params: dict | None = None) -> dict:
-        url = f"{api_base()}/index.php?api=1&action={action}"
+        # Call the PHP API controller directly. The shared host can serve the
+        # front controller for GETs but return an nginx 405 for some POSTs.
+        url = f"{api_base()}/api.php?action={action}"
         request_params = dict(params or {}) if method.upper() == "GET" else {}
         # Shared hosts and edge caches must never reuse API output, especially manifests.
         # POST requests carry their fields in JSON; keeping the query string action-only
