@@ -50,7 +50,7 @@ class Api:
         }
 
     async def request(self, action: str, method: str = "GET", payload: dict | None = None, params: dict | None = None) -> dict:
-        url = f"{api_base()}/index.php?api=1&action={action}"
+        url = f"{api_base()}/api.php?action={action}"
         request_params = dict(params or {})
         # A unique query parameter and explicit no-cache headers keep shared hosting
         # caches from serving the app shell in place of API JSON.
