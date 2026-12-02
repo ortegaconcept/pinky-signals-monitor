@@ -38,7 +38,7 @@ class Api:
         self.headers = {"X-Worker-Token": os.environ.get("WORKER_TOKEN", ""), "Accept": "application/json"}
 
     async def request(self, action: str, method: str = "GET", payload: dict | None = None, params: dict | None = None) -> dict:
-        url = f"{api_base()}/api.php?action={action}"
+        url = f"{api_base()}/index.php?api=1&action={action}"
         # The restart probe intentionally increments a counter on every call; do not
         # retry it here because Modal's retry is the behavior under test.
         max_attempts = 1 if action == "worker_restart_probe" else API_MAX_ATTEMPTS
@@ -649,9 +649,19 @@ def forced_restart_recovery_probe(probe_id: str) -> dict:
     return {"probe_id": probe_id, "attempts": attempts, "recovered": attempts >= 2}
 
 
+@app.function(image=image, secrets=[secrets_ref], timeout=60, retries=modal.Retries(max_retries=1))
+def set_vapid_public_key(public_key: str) -> dict:
+    async def run() -> dict:
+        async with aiohttp.ClientSession(timeout=API_TIMEOUT) as session:
+            return await Api(session).request("worker_vapid_public", "POST", {"public_key": public_key})
+    return asyncio.run(run())
+
+
 @app.local_entrypoint()
-def main(test_user_id: int = 0, probe_restart: bool = False, test_deriv_symbol: str = "") -> None:
-    if test_user_id > 0:
+def main(test_user_id: int = 0, probe_restart: bool = False, test_deriv_symbol: str = "", set_vapid_public_key: str = "") -> None:
+    if set_vapid_public_key:
+        print(json.dumps(set_vapid_public_key.remote(set_vapid_public_key), indent=2))
+    elif test_user_id > 0:
         print(json.dumps(test_phone_notification.remote(test_user_id), indent=2))
     elif probe_restart:
         probe_id = "restart-" + secrets.token_hex(12)
