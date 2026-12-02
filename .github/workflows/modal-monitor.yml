@@ -9,6 +9,7 @@ on:
         type: choice
         options:
           - deriv_probe
+          - list_deriv_symbols
           - deploy_monitor
           - test_phone_notification
           - forced_restart_probe
@@ -63,6 +64,10 @@ jobs:
         env:
           DERIV_TEST_SYMBOL: ${{ inputs.deriv_symbol }}
         run: modal run modal/monitor.py --test-deriv-symbol "$DERIV_TEST_SYMBOL"
+
+      - name: List live Deriv symbols
+        if: ${{ inputs.task == 'list_deriv_symbols' }}
+        run: python modal/list_deriv_symbols.py
 
       - name: Test phone notification
         if: ${{ inputs.task == 'test_phone_notification' }}
