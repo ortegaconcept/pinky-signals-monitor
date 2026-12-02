@@ -782,7 +782,9 @@ async def market_stream(
                                 try:
                                     completed, _ = await record_trade_outcome(api, trade, "stop_hit", price)
                                     if completed:
-                                        open_trades_by_symbol[symbol].remove(trade)
+                                        active_trades = open_trades_by_symbol.get(symbol, [])
+                                        if trade in active_trades:
+                                            active_trades.remove(trade)
                                 except Exception:
                                     LOG.exception("Could not record stop outcome for signal %s user %s", trade.get("signal_id"), trade.get("user_id"))
                                 continue
@@ -800,7 +802,9 @@ async def market_stream(
                                 try:
                                     completed, _ = await record_trade_outcome(api, trade, "target_2_hit", price)
                                     if completed:
-                                        open_trades_by_symbol[symbol].remove(trade)
+                                        active_trades = open_trades_by_symbol.get(symbol, [])
+                                        if trade in active_trades:
+                                            active_trades.remove(trade)
                                 except Exception:
                                     LOG.exception("Could not record target 2 outcome for signal %s user %s", trade.get("signal_id"), trade.get("user_id"))
 
