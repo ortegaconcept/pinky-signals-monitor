@@ -1,6 +1,6 @@
 # Pinky Signals Modal monitor
 
-This repository contains the Modal service for the Pinky Signals Deriv market monitor. It monitors every enabled instrument, records prices and market structure through the Pinky Signals API, and sends a single setup notification per confirmed structure only when the API confirms fresh data and active access.
+This repository contains the Modal service for the Pinky Signals Deriv market monitor. It monitors every enabled instrument, records prices and market structure through the Pinky Signals PHP API controller (`/api.php`), and sends a single setup notification per confirmed structure only when the API confirms fresh data and active access. The monitor calls the controller directly because the shared host has returned web-server 405/HTML responses for some POST requests sent through the homepage front controller.
 
 ## Confirmed setup flow
 
