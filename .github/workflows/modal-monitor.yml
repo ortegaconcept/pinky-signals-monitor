@@ -71,7 +71,7 @@ jobs:
         run: python modal/list_deriv_symbols.py
 
       - name: Probe candidate replacement symbols
-        if: \u0024{{ inputs.task == 'probe_replacement_symbols' }}
+        if: ${{ inputs.task == 'probe_replacement_symbols' }}
         run: python modal/probe_replacement_symbols.py
 
       - name: Test phone notification
