@@ -441,6 +441,90 @@ async def deliver_push(api: Api, signal_id: int, instrument_id: int, message: st
             LOG.exception("Could not save push result for user %s", user_id)
 
 
+LIFECYCLE_EVENT_TITLES = {
+    "trade_executed": "Trade marked executed",
+    "target_1_hit": "Target 1 hit",
+    "target_2_hit": "Target 2 hit",
+    "stop_hit": "Stop hit",
+}
+
+
+async def deliver_lifecycle_event(api: Api, event: dict) -> None:
+    event_id = int(event["event_id"])
+    user_id = int(event["user_id"])
+    signal_id = int(event["signal_id"])
+    event_type = str(event.get("event_type") or "")
+    title = LIFECYCLE_EVENT_TITLES.get(event_type, "Signal update")
+    symbol = str(event.get("display_name") or event.get("symbol") or "Signal")
+    price = float(event.get("price") or 0)
+    price_text = f"{price:.10g}"
+    bias = str(event.get("bias") or "").capitalize()
+    if event_type == "trade_executed":
+        body = f"{symbol} · {bias} trade marked executed at {price_text}."
+    else:
+        body = f"{symbol} · {bias} · {title.lower()} at {price_text}."
+    try:
+        result = await api.request("worker_event_targets", "POST", {"user_id": user_id})
+        targets = result.get("targets", [])
+    except Exception:
+        LOG.exception("Could not load lifecycle push targets for event %s", event_id)
+        return
+
+    if not targets:
+        await api.request("worker_event_delivery", "POST", {
+            "event_id": event_id, "user_id": user_id, "status": "skipped",
+            "details": "no_active_push_subscriptions",
+        })
+        return
+
+    sent, failed = 0, 0
+    for target in targets:
+        try:
+            await push_one(target, {
+                "title": f"Pinky Signals · {title}",
+                "body": body,
+                "url": "/",
+                "tag": f"signal-event-{event_id}",
+            })
+            sent += 1
+        except Exception as exc:
+            failed += 1
+            LOG.warning("Lifecycle push failed for event %s user %s: %s", event_id, user_id, exc)
+            response = getattr(exc, "response", None)
+            if getattr(response, "status_code", None) in (404, 410):
+                try:
+                    await api.request("worker_remove_subscription", "POST", {"endpoint": target["endpoint"]})
+                except Exception:
+                    LOG.exception("Could not remove an expired lifecycle push subscription")
+
+    status = "sent" if sent else "failed"
+    details = f"sent={sent}; failed={failed}"
+    await api.request("worker_event_delivery", "POST", {
+        "event_id": event_id, "user_id": user_id, "status": status, "details": details,
+    })
+
+
+async def flush_lifecycle_push_events(api: Api) -> None:
+    result = await api.request("worker_pending_events")
+    events = result.get("events", [])
+    for event in events:
+        try:
+            await deliver_lifecycle_event(api, event)
+        except Exception:
+            LOG.exception("Could not complete lifecycle push event %s", event.get("event_id"))
+
+
+async def record_trade_outcome(api: Api, trade: dict, event_type: str, price: float) -> tuple[bool, dict]:
+    result = await api.request("worker_record_outcome", "POST", {
+        "signal_id": int(trade["signal_id"]),
+        "user_id": int(trade["user_id"]),
+        "event_type": event_type,
+        "price": price,
+    })
+    completed = bool(result.get("event_id") or result.get("duplicate") or result.get("closed"))
+    return completed, result
+
+
 async def send_test_push(session: aiohttp.ClientSession, user_id: int) -> dict:
     api = Api(session)
     targets = (await api.request("worker_test_targets", "POST", {"user_id": user_id})).get("targets", [])
@@ -582,6 +666,7 @@ async def market_stream(
     api: Api,
     instruments: list[dict],
     state_by_id: dict[int, dict],
+    open_trades_by_symbol: dict[str, list[dict]],
 ) -> None:
     """Monitor every enabled market through one shared Deriv WebSocket."""
     ws_url = DERIV_PUBLIC_WS_URL
@@ -684,6 +769,45 @@ async def market_stream(
                             })
                             track["pending_reaction"] = None
                             continue
+                        # Record target/stop outcomes from fresh live ticks after the user marks a fill.
+                        for trade in list(open_trades_by_symbol.get(symbol, [])):
+                            bias = str(trade.get("bias") or "").lower()
+                            if bias not in ("buyer", "seller"):
+                                continue
+                            stop_loss = float(trade.get("stop_loss") or 0)
+                            target_1 = float(trade.get("target_1") or 0)
+                            target_2 = float(trade.get("target_2") or 0)
+                            stop_reached = price <= stop_loss if bias == "buyer" else price >= stop_loss
+                            if stop_reached:
+                                try:
+                                    completed, _ = await record_trade_outcome(api, trade, "stop_hit", price)
+                                    if completed:
+                                        active_trades = open_trades_by_symbol.get(symbol, [])
+                                        if trade in active_trades:
+                                            active_trades.remove(trade)
+                                except Exception:
+                                    LOG.exception("Could not record stop outcome for signal %s user %s", trade.get("signal_id"), trade.get("user_id"))
+                                continue
+
+                            target_1_reached = price >= target_1 if bias == "buyer" else price <= target_1
+                            target_2_reached = price >= target_2 if bias == "buyer" else price <= target_2
+                            if target_1_reached and not bool(trade.get("target_1_hit")):
+                                try:
+                                    completed, _ = await record_trade_outcome(api, trade, "target_1_hit", price)
+                                    if completed:
+                                        trade["target_1_hit"] = True
+                                except Exception:
+                                    LOG.exception("Could not record target 1 outcome for signal %s user %s", trade.get("signal_id"), trade.get("user_id"))
+                            if target_2_reached and bool(trade.get("target_1_hit")):
+                                try:
+                                    completed, _ = await record_trade_outcome(api, trade, "target_2_hit", price)
+                                    if completed:
+                                        active_trades = open_trades_by_symbol.get(symbol, [])
+                                        if trade in active_trades:
+                                            active_trades.remove(trade)
+                                except Exception:
+                                    LOG.exception("Could not record target 2 outcome for signal %s user %s", trade.get("signal_id"), trade.get("user_id"))
+
                         candle_epoch = epoch - (epoch % timeframe)
                         closed_bar = None
                         skipped_gap = False
@@ -838,10 +962,14 @@ async def monitor_loop(run_seconds: int = 85800) -> None:
     stream_task: asyncio.Task | None = None
     states: dict[int, dict] = {}
     configured: dict[int, dict] = {}
+    open_trades_by_symbol: dict[str, list[dict]] = {}
     stream_signature = ""
     started_at = time.monotonic()
     last_manifest = 0.0
     last_heartbeat = 0.0
+    last_trade_refresh = 0.0
+    last_event_flush = 0.0
+    lifecycle_flush_task: asyncio.Task | None = None
     try:
         while time.monotonic() - started_at < run_seconds:
             now = time.monotonic()
@@ -860,12 +988,33 @@ async def monitor_loop(run_seconds: int = 85800) -> None:
                         stream_signature = new_signature
                         if stream_items:
                             stream_task = asyncio.create_task(
-                                market_stream(session, api, stream_items, states),
+                                market_stream(session, api, stream_items, states, open_trades_by_symbol),
                                 name="deriv-shared-markets",
                             )
                             LOG.info("Shared Deriv stream configured for %d enabled instruments", len(stream_items))
                 except Exception:
                     LOG.exception("Could not read the active instrument manifest")
+
+            if now - last_trade_refresh > 12:
+                last_trade_refresh = now
+                try:
+                    trade_result = await api.request("worker_open_trades")
+                    refreshed: dict[str, list[dict]] = {}
+                    for trade in trade_result.get("trades", []):
+                        symbol = str(trade.get("symbol") or "")
+                        if symbol:
+                            trade["target_1_hit"] = bool(int(trade.get("target_1_hit") or 0))
+                            refreshed.setdefault(symbol, []).append(trade)
+                    open_trades_by_symbol.clear()
+                    open_trades_by_symbol.update(refreshed)
+                except Exception:
+                    LOG.exception("Could not refresh open user-marked trades")
+
+            if now - last_event_flush > 10 and (lifecycle_flush_task is None or lifecycle_flush_task.done()):
+                last_event_flush = now
+                lifecycle_flush_task = asyncio.create_task(
+                    flush_lifecycle_push_events(api), name="signal-lifecycle-push-events"
+                )
 
             if now - last_heartbeat > 15:
                 payload = []
@@ -897,6 +1046,9 @@ async def monitor_loop(run_seconds: int = 85800) -> None:
         if stream_task:
             stream_task.cancel()
             await asyncio.gather(stream_task, return_exceptions=True)
+        if lifecycle_flush_task:
+            lifecycle_flush_task.cancel()
+            await asyncio.gather(lifecycle_flush_task, return_exceptions=True)
         await session.close()
 
 @app.function(
