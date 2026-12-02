@@ -658,9 +658,9 @@ def set_vapid_public_key(public_key: str) -> dict:
 
 
 @app.local_entrypoint()
-def main(test_user_id: int = 0, probe_restart: bool = False, test_deriv_symbol: str = "", set_vapid_public_key: str = "") -> None:
-    if set_vapid_public_key:
-        print(json.dumps(set_vapid_public_key.remote(set_vapid_public_key), indent=2))
+def main(test_user_id: int = 0, probe_restart: bool = False, test_deriv_symbol: str = "", vapid_public_key_value: str = "") -> None:
+    if vapid_public_key_value:
+        print(json.dumps(set_vapid_public_key.remote(vapid_public_key_value), indent=2))
     elif test_user_id > 0:
         print(json.dumps(test_phone_notification.remote(test_user_id), indent=2))
     elif probe_restart:
