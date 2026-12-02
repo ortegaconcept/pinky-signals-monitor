@@ -87,7 +87,7 @@ jobs:
         if: ${{ inputs.task == 'configure_vapid' }}
         env:
           VAPID_PUBLIC_KEY: ${{ steps.vapid.outputs.public_key }}
-        run: modal run modal/monitor.py --set-vapid-public-key "$VAPID_PUBLIC_KEY"
+        run: modal run modal/monitor.py --vapid-public-key-value "$VAPID_PUBLIC_KEY"
 
       - name: Send a phone notification test
         if: ${{ inputs.task == 'configure_vapid' }}
