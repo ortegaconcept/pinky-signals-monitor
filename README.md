@@ -1,6 +1,12 @@
 # Pinky Signals Modal monitor
 
-This repository contains the Modal service for the Pinky Signals Deriv market monitor. It monitors every enabled instrument, records prices and market structure through the Pinky Signals API, and sends customer alerts only when the API confirms active paid access.
+This repository contains the Modal service for the Pinky Signals Deriv market monitor. It monitors every enabled instrument, records prices and market structure through the Pinky Signals API, and sends a single setup notification per confirmed structure only when the API confirms fresh data and active access.
+
+## Confirmed setup flow
+
+The monitor requires fresh Deriv ticks and non-neutral swing structure. It defines a buyer point of interest from the confirmed major low and a seller point of interest from the confirmed major high, then checks the zone for completed-candle reversal evidence. The evidence rules recognize hammer/shooting-star shapes, bullish/bearish engulfing candles, morning/evening stars, inside-bar breaks, liquidity sweeps with reclaim, equal-fractal liquidity pools, and a displacement-backed opposing-candle order-block proxy. A later completed candle must close through the reaction trigger before one setup is sent for that structure.
+
+Setups include a POI entry area, invalidation level, two targets, timeframe, and a 0–10 confluence score. The score counts rule confluence; it is not a calibrated probability or a claim of win rate. “Order blocks” and liquidity pools are inferred from OHLC candles because the Deriv tick/candle feed does not expose hidden orders or a live order book. Stale data, neutral structure, unconfirmed reactions, and levels without adequate target room do not produce notifications.
 
 ## Modal workspace
 
@@ -9,7 +15,7 @@ Use the `ortegaconcept` workspace and the `main` environment. The Modal app is n
 Create that Secret in the Modal dashboard before running the Deriv probe. For the probe, set:
 
 - `SIGNALS_API_BASE_URL=https://signals.pinky.ng`
-- The monitor uses Deriv’s public market-data WebSocket and does not require a Deriv app ID or account token. `DERIV_APP_ID`, if present from an earlier setup, is ignored.
+- `DERIV_APP_ID=1089` for the first connectivity check, or use the registered Deriv app ID
 
 The Deriv-only probe does not call the Pinky Signals API, so it does not need `WORKER_TOKEN`.
 
