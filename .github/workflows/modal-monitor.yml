@@ -12,6 +12,7 @@ on:
           - deploy_monitor
           - test_phone_notification
           - forced_restart_probe
+          - configure_vapid
       deriv_symbol:
         description: Deriv symbol for the connectivity probe
         required: false
@@ -73,9 +74,26 @@ jobs:
         if: ${{ inputs.task == 'forced_restart_probe' }}
         run: modal run modal/monitor.py --probe-restart
 
+      - name: Generate VAPID keys and store the private key in Modal
+        id: vapid
+        if: ${{ inputs.task == 'configure_vapid' }}
+        run: python modal/configure_vapid.py >> "$GITHUB_OUTPUT"
+
       - name: Deploy scheduled monitor
-        if: ${{ inputs.task == 'deploy_monitor' }}
+        if: ${{ inputs.task == 'deploy_monitor' || inputs.task == 'configure_vapid' }}
         run: modal deploy modal/monitor.py
+
+      - name: Configure the public key in Pinky Signals
+        if: ${{ inputs.task == 'configure_vapid' }}
+        env:
+          VAPID_PUBLIC_KEY: ${{ steps.vapid.outputs.public_key }}
+        run: modal run modal/monitor.py --set-vapid-public-key "$VAPID_PUBLIC_KEY"
+
+      - name: Send a phone notification test
+        if: ${{ inputs.task == 'configure_vapid' }}
+        env:
+          PINKY_TEST_USER_ID: ${{ inputs.test_user_id }}
+        run: modal run modal/monitor.py --test-user-id "$PINKY_TEST_USER_ID"
 
       - name: Start the first monitor run
         if: ${{ inputs.task == 'deploy_monitor' }}
