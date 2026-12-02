@@ -51,9 +51,12 @@ class Api:
 
     async def request(self, action: str, method: str = "GET", payload: dict | None = None, params: dict | None = None) -> dict:
         url = f"{api_base()}/index.php?api=1&action={action}"
-        request_params = dict(params or {})
-        # Shared hosts and edge caches must never reuse API output, especially heartbeats.
-        request_params["_pinky_cache_buster"] = str(time.time_ns())
+        request_params = dict(params or {}) if method.upper() == "GET" else {}
+        # Shared hosts and edge caches must never reuse API output, especially manifests.
+        # POST requests carry their fields in JSON; keeping the query string action-only
+        # also avoids shared-host security rules that reject signal/user IDs in a URL.
+        if method.upper() == "GET":
+            request_params["_pinky_cache_buster"] = str(time.time_ns())
         # The restart probe intentionally increments a counter on every call; do not
         # retry it here because Modal's retry is the behavior under test.
         max_attempts = 1 if action == "worker_restart_probe" else API_MAX_ATTEMPTS
@@ -312,7 +315,10 @@ def make_trade_setup(
     if pool_count >= 2:
         score += 1
     score = min(score, 10)
-    if score < 6 or not (patterns or swept or has_order_block):
+    evidence_groups = sum((bool(patterns), bool(swept), bool(has_order_block), pool_count >= 2))
+    # A single candle label or inferred zone alone is too weak to page users.
+    # Require a closed-candle break plus at least two separate confluence groups.
+    if score < 7 or evidence_groups < 2:
         return None
     evidence = []
     if patterns:
@@ -322,9 +328,10 @@ def make_trade_setup(
     if has_order_block:
         evidence.append("displacement-backed order-block proxy")
     if pool_count >= 2:
-        evidence.append(f"equal-swing liquidity pool ({pool_count} fractals)")
+        shape = "double-bottom / equal-low" if bias == "buyer" else "double-top / equal-high"
+        evidence.append(f"{shape} liquidity pool ({pool_count} confirmed fractals)")
     context = (
-        f"{bias.title()} structure at a confirmed fractal POI; reaction confirmed by a closed candle beyond "
+        f"{bias.title()} structure at a confirmed fractal POI; reaction confirmed by a later closed candle beyond "
         f"{price_text(reaction_level)}. Confluence: {', '.join(evidence)}. "
         "Order blocks and liquidity pools are inferred from OHLC candles, not live order-book data."
     )
@@ -408,7 +415,7 @@ async def push_one(target: dict, payload: dict) -> None:
 
 async def deliver_push(api: Api, signal_id: int, instrument_id: int, message: str, symbol: str) -> None:
     try:
-        result = await api.request("worker_push_targets", params={"signal_id": signal_id, "instrument_id": instrument_id})
+        result = await api.request("worker_push_targets", "POST", {"signal_id": signal_id, "instrument_id": instrument_id})
     except Exception:
         LOG.exception("Could not load push targets for signal %s", signal_id)
         return
@@ -434,7 +441,7 @@ async def deliver_push(api: Api, signal_id: int, instrument_id: int, message: st
 
 async def send_test_push(session: aiohttp.ClientSession, user_id: int) -> dict:
     api = Api(session)
-    targets = (await api.request("worker_test_targets", params={"user_id": user_id})).get("targets", [])
+    targets = (await api.request("worker_test_targets", "POST", {"user_id": user_id})).get("targets", [])
     sent, failed = 0, 0
     for target in targets:
         try:
