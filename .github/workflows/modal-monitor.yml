@@ -10,6 +10,7 @@ on:
         options:
           - deriv_probe
           - list_deriv_symbols
+          - probe_replacement_symbols
           - deploy_monitor
           - test_phone_notification
           - forced_restart_probe
@@ -68,6 +69,10 @@ jobs:
       - name: List live Deriv symbols
         if: ${{ inputs.task == 'list_deriv_symbols' }}
         run: python modal/list_deriv_symbols.py
+
+      - name: Probe candidate replacement symbols
+        if: \u0024{{ inputs.task == 'probe_replacement_symbols' }}
+        run: python modal/probe_replacement_symbols.py
 
       - name: Test phone notification
         if: ${{ inputs.task == 'test_phone_notification' }}
