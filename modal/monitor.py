@@ -10,6 +10,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import aiohttp
 import modal
@@ -23,7 +24,13 @@ LOG = logging.getLogger("pinky_signals_monitor")
 
 
 def api_base() -> str:
-    return os.environ.get("SIGNALS_API_BASE_URL", "https://signals.pinky.ng").rstrip("/")
+    configured = os.environ.get("SIGNALS_API_BASE_URL", "https://signals.pinky.ng").strip()
+    parsed = urlsplit(configured)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise RuntimeError("SIGNALS_API_BASE_URL must be an http(s) site origin.")
+    if parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
+        LOG.warning("Ignoring path/query components in SIGNALS_API_BASE_URL; configure only the site origin.")
+    return f"{parsed.scheme}://{parsed.netloc}"
 
 app = modal.App(APP_NAME)
 image = modal.Image.debian_slim(python_version="3.12").pip_install_from_requirements(
@@ -35,16 +42,25 @@ secrets_ref = modal.Secret.from_name("pinky-signals-monitor")
 class Api:
     def __init__(self, session: aiohttp.ClientSession):
         self.session = session
-        self.headers = {"X-Worker-Token": os.environ.get("WORKER_TOKEN", ""), "Accept": "application/json"}
+        self.headers = {
+            "X-Worker-Token": os.environ.get("WORKER_TOKEN", ""),
+            "Accept": "application/json",
+            "Cache-Control": "no-cache, no-store, max-age=0",
+            "Pragma": "no-cache",
+        }
 
     async def request(self, action: str, method: str = "GET", payload: dict | None = None, params: dict | None = None) -> dict:
         url = f"{api_base()}/index.php?api=1&action={action}"
+        request_params = dict(params or {})
+        # A unique query parameter and explicit no-cache headers keep shared hosting
+        # caches from serving the app shell in place of API JSON.
+        request_params["_pinky_cache_buster"] = str(time.time_ns())
         # The restart probe intentionally increments a counter on every call; do not
         # retry it here because Modal's retry is the behavior under test.
         max_attempts = 1 if action == "worker_restart_probe" else API_MAX_ATTEMPTS
         for attempt in range(1, max_attempts + 1):
             try:
-                async with self.session.request(method, url, headers=self.headers, json=payload, params=params) as response:
+                async with self.session.request(method, url, headers=self.headers, json=payload, params=request_params) as response:
                     status = response.status
                     content_type = response.headers.get("Content-Type", "unknown")
                     raw_body = await response.text()
@@ -67,8 +83,10 @@ class Api:
                         continue
 
                     if not isinstance(body, dict):
+                        excerpt = " ".join(raw_body.split())[:160]
                         raise RuntimeError(
-                            f"Signals API {action} returned a non-JSON response (HTTP {status}, content-type={content_type})"
+                            f"Signals API {action} returned a non-JSON response "
+                            f"(HTTP {status}, content-type={content_type}, excerpt={excerpt!r})"
                         )
                     if status >= 400 or not body.get("ok"):
                         raise RuntimeError(
