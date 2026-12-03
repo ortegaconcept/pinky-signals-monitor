@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import secrets
 import time
@@ -26,8 +27,8 @@ DEFAULT_ZONE_ATR_MULTIPLIER = 0.25
 CALIBRATED_ZONE_ATR_FLOOR = 0.50
 MIN_TARGET_SPACING_R = 0.10
 MAX_CHASE_DISTANCE_ATR = 0.75
-MIN_SETUP_CONFLUENCE_SCORE = 6
-MIN_SETUP_EVIDENCE_GROUPS = 1
+MIN_SETUP_CONFLUENCE_SCORE = 8
+MIN_SETUP_EVIDENCE_GROUPS = 2
 
 
 def effective_zone_atr_multiplier(configured: Any) -> float:
@@ -341,7 +342,7 @@ def make_trade_setup(
         score += 1
     score = min(score, 10)
     evidence_groups = sum((bool(patterns), bool(swept), bool(has_order_block), pool_count >= 2))
-    # Keep the closed-candle break, while allowing one independent confluence group.
+    # Keep the closed-candle break and require two independent evidence groups.
     if score < MIN_SETUP_CONFLUENCE_SCORE:
         return reject("insufficient_confluence_score")
     if evidence_groups < MIN_SETUP_EVIDENCE_GROUPS:
@@ -371,7 +372,7 @@ def make_trade_setup(
         "bias": bias, "price": reaction_close, "zone_price": zone_level,
         "entry_low": poi_low, "entry_high": poi_high, "stop_loss": stop,
         "target_1": target_1, "target_2": target_2, "risk_reward": reward_risk,
-        "confluence_score": score, "timeframe_seconds": timeframe,
+        "confluence_score": score, "evidence_groups": evidence_groups, "timeframe_seconds": timeframe,
         "setup_context": context[:500], "message": message[:500],
     }
 
@@ -429,9 +430,29 @@ def make_continuation_setup(
         "bias": bias, "price": confirmation_close, "zone_price": broken_level,
         "entry_low": entry_low, "entry_high": entry_high, "stop_loss": stop,
         "target_1": target_1, "target_2": target_2, "risk_reward": 1.5,
-        "confluence_score": score, "timeframe_seconds": timeframe,
+        "confluence_score": score, "evidence_groups": 2, "timeframe_seconds": timeframe,
         "setup_context": context[:500], "message": message[:500],
     }
+
+
+def setup_already_resolved(setup: dict[str, Any], live_price: float) -> str | None:
+    """Reject a proposed setup if the current quote has already reached its stop or first target."""
+    if not math.isfinite(live_price):
+        return None
+    bias = str(setup.get("bias") or "").lower()
+    stop = float(setup.get("stop_loss") or 0)
+    target_1 = float(setup.get("target_1") or 0)
+    if bias == "buyer":
+        if live_price <= stop:
+            return "invalidation"
+        if live_price >= target_1:
+            return "target_1"
+    elif bias == "seller":
+        if live_price >= stop:
+            return "invalidation"
+        if live_price <= target_1:
+            return "target_1"
+    return None
 
 
 def mysql_datetime(epoch: int | float) -> str:
@@ -825,7 +846,12 @@ async def market_stream(
                         error = finished.exception()
                         LOG.error("Signal delivery task failed: %s", error, exc_info=(type(error), error, error.__traceback__))
 
-                def queue_signal(instrument: dict, key: str, setup: dict[str, Any]) -> None:
+                def queue_signal(instrument: dict, key: str, setup: dict[str, Any], live_price: float) -> None:
+                    resolved = setup_already_resolved(setup, live_price)
+                    if resolved:
+                        count_diagnostic(str(instrument["symbol"]), f"signal_not_sent_live_{resolved}")
+                        LOG.info("Skipping setup already resolved at live quote: symbol=%s reason=%s", instrument["symbol"], resolved)
+                        return
                     task = asyncio.create_task(emit_signal(api, instrument, key, setup))
                     signal_tasks.add(task)
                     task.add_done_callback(signal_tasks.discard)
@@ -1073,7 +1099,7 @@ async def market_stream(
                                         continuation_consumed_bar = True
                                         if setup:
                                             count_diagnostic(symbol, "continuation_setup_queued")
-                                            queue_signal(instrument, key, setup)
+                                            queue_signal(instrument, key, setup, price)
                                             track["setup_sent_key"] = key
                                         else:
                                             count_diagnostic(symbol, "continuation_setup_rejected")
@@ -1180,7 +1206,7 @@ async def market_stream(
                                 track["pending_reaction"] = None
                                 if setup:
                                     count_diagnostic(symbol, "setup_queued")
-                                    queue_signal(instrument, key, setup)
+                                    queue_signal(instrument, key, setup, price)
                                     track["setup_sent_key"] = key
                             elif pending["bars_waited"] >= 3:
                                 count_diagnostic(symbol, "reaction_expired")
@@ -1224,9 +1250,13 @@ async def emit_signal(api: Api, instrument: dict, key: str, setup: dict[str, Any
         "entry_low": f"{setup['entry_low']:.10f}", "entry_high": f"{setup['entry_high']:.10f}",
         "stop_loss": f"{setup['stop_loss']:.10f}", "target_1": f"{setup['target_1']:.10f}",
         "target_2": f"{setup['target_2']:.10f}", "risk_reward": f"{setup['risk_reward']:.4f}",
-        "confluence_score": setup["confluence_score"], "timeframe_seconds": setup["timeframe_seconds"],
+        "confluence_score": setup["confluence_score"], "evidence_groups": setup["evidence_groups"],
+        "timeframe_seconds": setup["timeframe_seconds"],
         "setup_context": setup["setup_context"], "message": setup["message"],
     })
+    if result.get("skipped"):
+        LOG.info("Confirmed setup skipped by Signals API: symbol=%s reason=%s", symbol, result["skipped"])
+        return
     if result.get("signal_id"):
         LOG.info("Confirmed setup saved: signal_id=%s symbol=%s", result["signal_id"], symbol)
         await deliver_push(api, int(result["signal_id"]), int(instrument["id"]), setup["message"], str(instrument["display_name"]))
