@@ -22,6 +22,15 @@ API_RETRYABLE_STATUS = frozenset({408, 425, 429, 500, 502, 503, 504})
 API_MAX_ATTEMPTS = 3
 LOG = logging.getLogger("pinky_signals_monitor")
 
+DEFAULT_ZONE_ATR_MULTIPLIER = 0.25
+CALIBRATED_ZONE_ATR_FLOOR = 0.50
+
+
+def effective_zone_atr_multiplier(configured: Any) -> float:
+    """Widen configured POI bands to the calibrated minimum without narrowing custom bands."""
+    value = float(configured or DEFAULT_ZONE_ATR_MULTIPLIER)
+    return max(value, CALIBRATED_ZONE_ATR_FLOOR)
+
 
 def api_base() -> str:
     configured = os.environ.get("SIGNALS_API_BASE_URL", "https://signals.pinky.ng").strip()
@@ -782,7 +791,7 @@ async def market_stream(
                         timeframe = int(instrument.get("timeframe_seconds") or 300)
                         count = int(instrument.get("lookback_candles") or 120)
                         strength = int(instrument.get("swing_strength") or 3)
-                        zone_multiplier = float(instrument.get("zone_atr_multiplier") or 0.25)
+                        zone_multiplier = effective_zone_atr_multiplier(instrument.get("zone_atr_multiplier"))
                         track = runtime[symbol]
                         candles = track["candles"]
                         price, epoch = float(tick["quote"]), int(tick["epoch"])
@@ -1029,6 +1038,13 @@ async def monitor_loop(run_seconds: int = 85800) -> None:
                     manifest = await api.request("worker_manifest")
                     configured = {int(item["id"]): item for item in manifest.get("instruments", [])}
                     stream_items = list(configured.values())
+                    widened_symbols = []
+                    for item in stream_items:
+                        configured_multiplier = float(item.get("zone_atr_multiplier") or DEFAULT_ZONE_ATR_MULTIPLIER)
+                        effective_multiplier = effective_zone_atr_multiplier(item.get("zone_atr_multiplier"))
+                        if effective_multiplier > configured_multiplier:
+                            widened_symbols.append(str(item["symbol"]))
+                        item["zone_atr_multiplier"] = effective_multiplier
                     new_signature = json.dumps(stream_items, sort_keys=True, separators=(",", ":"))
                     if new_signature != stream_signature:
                         if stream_task:
@@ -1036,6 +1052,13 @@ async def monitor_loop(run_seconds: int = 85800) -> None:
                             await asyncio.gather(stream_task, return_exceptions=True)
                             stream_task = None
                         stream_signature = new_signature
+                        LOG.info(
+                            "POI calibration active: minimum=%.2f ATR; widened %d/%d enabled markets%s",
+                            CALIBRATED_ZONE_ATR_FLOOR,
+                            len(widened_symbols),
+                            len(stream_items),
+                            f" ({', '.join(widened_symbols)})" if widened_symbols else "",
+                        )
                         if stream_items:
                             stream_task = asyncio.create_task(
                                 market_stream(session, api, stream_items, states, open_trades_by_symbol),
