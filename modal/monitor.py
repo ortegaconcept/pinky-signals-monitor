@@ -376,6 +376,64 @@ def make_trade_setup(
     }
 
 
+def make_continuation_setup(
+    bias: str, broken_level: float, retest_low: float, retest_high: float,
+    atr: float, confirmation_close: float, timeframe: int,
+    diagnostics: dict[str, int] | None = None,
+) -> dict[str, Any] | None:
+    """Build a trend-continuation setup after a closed-candle break, held retest, and follow-through."""
+    def reject(reason: str) -> None:
+        if diagnostics is not None:
+            key = f"continuation_{reason}"
+            diagnostics[key] = diagnostics.get(key, 0) + 1
+        return None
+
+    if atr <= 0 or retest_low >= retest_high:
+        return reject("invalid_geometry")
+
+    entry_low = broken_level - atr * 0.10
+    entry_high = broken_level + atr * 0.10
+    buffer = atr * 0.20
+    if bias == "buyer":
+        stop = min(retest_low, broken_level) - buffer
+        risk = entry_high - stop
+        if risk <= 0:
+            return reject("nonpositive_risk")
+        if confirmation_close > entry_high + MAX_CHASE_DISTANCE_ATR * atr:
+            return reject("chased_price")
+        target_1 = entry_high + risk
+        target_2 = entry_high + 1.5 * risk
+    else:
+        stop = max(retest_high, broken_level) + buffer
+        risk = stop - entry_low
+        if risk <= 0:
+            return reject("nonpositive_risk")
+        if confirmation_close < entry_low - MAX_CHASE_DISTANCE_ATR * atr:
+            return reject("chased_price")
+        target_1 = entry_low - risk
+        target_2 = entry_low - 1.5 * risk
+
+    score = 8  # aligned structure, displacement break, held retest, and later close confirmation
+    context = (
+        f"{bias.title()} continuation: confirmed structure; closed candle broke the swing level "
+        f"{price_text(broken_level)} with displacement; price held a retest, then a later closed candle "
+        "confirmed follow-through. Levels are derived from OHLC candles and do not guarantee an outcome."
+    )
+    message = (
+        f"{bias.title()} continuation confirmed on the {max(1, timeframe // 60)}-minute chart. "
+        f"Entry area on a retest {price_text(entry_low)}–{price_text(entry_high)}; "
+        f"invalidation {price_text(stop)}; targets {price_text(target_1)} and {price_text(target_2)}; "
+        f"confluence {score}/10. Wait for the entry area; do not chase outside it."
+    )
+    return {
+        "bias": bias, "price": confirmation_close, "zone_price": broken_level,
+        "entry_low": entry_low, "entry_high": entry_high, "stop_loss": stop,
+        "target_1": target_1, "target_2": target_2, "risk_reward": 1.5,
+        "confluence_score": score, "timeframe_seconds": timeframe,
+        "setup_context": context[:500], "message": message[:500],
+    }
+
+
 def mysql_datetime(epoch: int | float) -> str:
     return datetime.fromtimestamp(float(epoch), timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
@@ -748,7 +806,7 @@ async def market_stream(
                     active[symbol] = instrument
                     runtime[symbol] = {
                         "candles": candles, "structure_key": None, "pending_reaction": None,
-                        "setup_sent_key": None, "last_closed_epoch": 0,
+                        "pending_break_retest": None, "setup_sent_key": None, "last_closed_epoch": 0,
                     }
 
                 if not active:
@@ -886,6 +944,11 @@ async def market_stream(
                             summary["bias"], float(summary["major_high"]), float(summary["major_low"]),
                             float(instrument.get("pip_size") or 1e-8),
                         ) if valid_structure else None
+                        pending_break_retest = track.get("pending_break_retest")
+                        if pending_break_retest and pending_break_retest.get("bias") != summary["bias"]:
+                            count_diagnostic(symbol, "continuation_bias_invalidated")
+                            track["pending_break_retest"] = None
+
                         if key != track["structure_key"]:
                             track["structure_key"] = key
                             track["pending_reaction"] = None
@@ -897,21 +960,165 @@ async def market_stream(
                         track["last_closed_epoch"] = int(closed_bar["epoch"])
                         if skipped_gap:
                             count_diagnostic(symbol, "gap_skipped")
+                            if track.get("pending_break_retest"):
+                                count_diagnostic(symbol, "continuation_gap_reset")
                             track["pending_reaction"] = None
+                            track["pending_break_retest"] = None
                             continue
                         if not valid_structure or key is None:
                             count_diagnostic(symbol, "no_directional_structure")
                             track["pending_reaction"] = None
+                            track["pending_break_retest"] = None
                             continue
                         if track["setup_sent_key"] == key:
                             count_diagnostic(symbol, "same_structure_suppressed")
                             track["pending_reaction"] = None
+                            track["pending_break_retest"] = None
                             continue
                         count_diagnostic(symbol, "directional_structure")
 
                         bias = summary["bias"]
                         major_high, major_low = float(summary["major_high"]), float(summary["major_low"])
                         atr = float(summary["atr"])
+                        closed_candles = candles[:-1]
+                        pending_break_retest = track.get("pending_break_retest")
+                        continuation_consumed_bar = False
+
+                        if pending_break_retest:
+                            pending_break_retest["bars_waited"] += 1
+                            level = float(pending_break_retest["level"])
+                            anchor = float(pending_break_retest["anchor"])
+                            phase = str(pending_break_retest["phase"])
+                            bar_open = float(closed_bar["open"])
+                            bar_close = float(closed_bar["close"])
+                            bar_high = float(closed_bar["high"])
+                            bar_low = float(closed_bar["low"])
+                            tolerance = atr * 0.15
+                            buyer = bias == "buyer"
+                            anchor_broken = bar_close <= anchor if buyer else bar_close >= anchor
+                            if anchor_broken:
+                                count_diagnostic(symbol, "continuation_anchor_invalidated")
+                                track["pending_break_retest"] = None
+                                continuation_consumed_bar = True
+                            elif phase == "wait_retest":
+                                failed_break = bar_close < level - tolerance if buyer else bar_close > level + tolerance
+                                retest_touched = (
+                                    bar_low <= level + tolerance and bar_high >= level - tolerance
+                                )
+                                wrong_side = (
+                                    bar_close < level if buyer else bar_close > level
+                                )
+                                if failed_break or (retest_touched and wrong_side):
+                                    count_diagnostic(symbol, "continuation_retest_failed")
+                                    track["pending_break_retest"] = None
+                                    continuation_consumed_bar = True
+                                elif (bar_close > level + atr if buyer else bar_close < level - atr):
+                                    count_diagnostic(symbol, "continuation_retest_missed")
+                                    track["pending_break_retest"] = None
+                                    continuation_consumed_bar = True
+                                elif retest_touched and (bar_close > bar_open if buyer else bar_close < bar_open):
+                                    pending_break_retest.update({
+                                        "phase": "confirm_follow_through",
+                                        "retest_low": bar_low, "retest_high": bar_high,
+                                        "trigger_high": bar_high, "trigger_low": bar_low,
+                                        "bars_waited": 0,
+                                    })
+                                    count_diagnostic(symbol, "continuation_retest_held")
+                                elif pending_break_retest["bars_waited"] >= 8:
+                                    count_diagnostic(symbol, "continuation_retest_expired")
+                                    track["pending_break_retest"] = None
+                                    continuation_consumed_bar = True
+                                else:
+                                    count_diagnostic(symbol, "continuation_waiting_for_retest")
+                            else:
+                                failed_retest = bar_close < level - tolerance if buyer else bar_close > level + tolerance
+                                retest_touched = (
+                                    bar_low <= level + tolerance and bar_high >= level - tolerance
+                                )
+                                retest_held = (
+                                    bar_close >= level and bar_close > bar_open
+                                    if buyer else bar_close <= level and bar_close < bar_open
+                                )
+                                if failed_retest or (retest_touched and not retest_held):
+                                    count_diagnostic(symbol, "continuation_retest_failed")
+                                    track["pending_break_retest"] = None
+                                    continuation_consumed_bar = True
+                                elif retest_touched:
+                                    pending_break_retest["retest_low"] = min(
+                                        float(pending_break_retest["retest_low"]), bar_low
+                                    )
+                                    pending_break_retest["retest_high"] = max(
+                                        float(pending_break_retest["retest_high"]), bar_high
+                                    )
+                                    pending_break_retest["trigger_high"] = bar_high
+                                    pending_break_retest["trigger_low"] = bar_low
+                                    pending_break_retest["bars_waited"] = 0
+                                    count_diagnostic(symbol, "continuation_retest_held")
+                                else:
+                                    followed_through = (
+                                        bar_close > float(pending_break_retest["trigger_high"]) and bar_close > bar_open
+                                        if buyer else
+                                        bar_close < float(pending_break_retest["trigger_low"]) and bar_close < bar_open
+                                    )
+                                    if followed_through:
+                                        count_diagnostic(symbol, "continuation_follow_through_confirmed")
+                                        setup = make_continuation_setup(
+                                            bias, level, float(pending_break_retest["retest_low"]),
+                                            float(pending_break_retest["retest_high"]), atr,
+                                            bar_close, timeframe,
+                                            diagnostics=diagnostics.setdefault(symbol, {}),
+                                        )
+                                        track["pending_break_retest"] = None
+                                        track["pending_reaction"] = None
+                                        continuation_consumed_bar = True
+                                        if setup:
+                                            count_diagnostic(symbol, "continuation_setup_queued")
+                                            queue_signal(instrument, key, setup)
+                                            track["setup_sent_key"] = key
+                                        else:
+                                            count_diagnostic(symbol, "continuation_setup_rejected")
+                                        continue
+                                    elif pending_break_retest["bars_waited"] >= 3:
+                                        count_diagnostic(symbol, "continuation_follow_through_expired")
+                                        track["pending_break_retest"] = None
+                                        continuation_consumed_bar = True
+                                    else:
+                                        count_diagnostic(symbol, "continuation_waiting_for_follow_through")
+
+                        if not pending_break_retest and not continuation_consumed_bar and len(closed_candles) >= 2:
+                            previous_close = float(closed_candles[-2]["close"])
+                            bar_open = float(closed_bar["open"])
+                            bar_close = float(closed_bar["close"])
+                            bar_high = float(closed_bar["high"])
+                            bar_low = float(closed_bar["low"])
+                            bar_span = max(bar_high - bar_low, 1e-12)
+                            close_position = (bar_close - bar_low) / bar_span
+                            if bias == "buyer":
+                                breakout_level = major_high
+                                breakout_confirmed = (
+                                    previous_close <= breakout_level + atr * 0.05
+                                    and bar_close > breakout_level + atr * 0.05
+                                    and bar_close - bar_open >= atr * 0.20
+                                    and close_position >= 0.65
+                                )
+                                breakout_anchor = major_low
+                            else:
+                                breakout_level = major_low
+                                breakout_confirmed = (
+                                    previous_close >= breakout_level - atr * 0.05
+                                    and bar_close < breakout_level - atr * 0.05
+                                    and bar_open - bar_close >= atr * 0.20
+                                    and close_position <= 0.35
+                                )
+                                breakout_anchor = major_high
+                            if breakout_confirmed:
+                                track["pending_break_retest"] = {
+                                    "bias": bias, "level": breakout_level, "anchor": breakout_anchor,
+                                    "phase": "wait_retest", "bars_waited": 0,
+                                    "break_epoch": int(closed_bar["epoch"]),
+                                }
+                                count_diagnostic(symbol, "continuation_displacement_break_seen")
+
                         base_low, base_high = (
                             (major_low, float(summary["lower_zone"])) if bias == "buyer"
                             else (float(summary["upper_zone"]), major_high)
@@ -923,14 +1130,11 @@ async def market_stream(
                         closed_candles = candles[:-1]
                         patterns = candle_patterns(closed_candles, bias)
                         order_block = find_order_block(closed_candles, bias, atr, base_low, base_high)
+                        # Keep the full confirmed swing POI. The OB remains an independent confluence
+                        # signal; narrowing the whole swing zone to one candle blocked valid zone retests.
                         poi_low, poi_high = base_low, base_high
                         if order_block:
-                            overlap_low = max(base_low, float(order_block["low"]))
-                            overlap_high = min(base_high, float(order_block["high"]))
-                            if overlap_low < overlap_high:
-                                if overlap_low > base_low or overlap_high < base_high:
-                                    count_diagnostic(symbol, "poi_order_block_refined")
-                                poi_low, poi_high = overlap_low, overlap_high
+                            count_diagnostic(symbol, "poi_order_block_confluence")
                         pool_pivots = summary["low_pivots"] if bias == "buyer" else summary["high_pivots"]
                         pool_reference = major_low if bias == "buyer" else major_high
                         pool_count = liquidity_pool_count(pool_pivots, pool_reference, max(atr * 0.15, float(instrument.get("pip_size") or 1e-8) * 2))
@@ -943,8 +1147,6 @@ async def market_stream(
                         bar_overlaps_poi = float(closed_bar["low"]) <= poi_high and float(closed_bar["high"]) >= poi_low
                         if structural_poi_touch:
                             count_diagnostic(symbol, "structural_poi_touch")
-                            if not bar_overlaps_poi:
-                                count_diagnostic(symbol, "poi_touch_blocked_by_ob_refinement")
                         pending = track["pending_reaction"]
                         if pending and pending["structure_key"] == key:
                             pending["bars_waited"] += 1
@@ -1077,6 +1279,10 @@ async def monitor_loop(run_seconds: int = 85800) -> None:
                             len(widened_symbols),
                             len(stream_items),
                             f" ({', '.join(widened_symbols)})" if widened_symbols else "",
+                        )
+                        LOG.info(
+                            "Closed-candle setup routes active: structural POI reaction and "
+                            "displacement break/retest continuation"
                         )
                         if stream_items:
                             stream_task = asyncio.create_task(
