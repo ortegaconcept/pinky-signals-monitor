@@ -24,6 +24,10 @@ LOG = logging.getLogger("pinky_signals_monitor")
 
 DEFAULT_ZONE_ATR_MULTIPLIER = 0.25
 CALIBRATED_ZONE_ATR_FLOOR = 0.50
+MIN_TARGET_SPACING_R = 0.10
+MAX_CHASE_DISTANCE_ATR = 0.75
+MIN_SETUP_CONFLUENCE_SCORE = 6
+MIN_SETUP_EVIDENCE_GROUPS = 1
 
 
 def effective_zone_atr_multiplier(configured: Any) -> float:
@@ -306,8 +310,10 @@ def make_trade_setup(
             return reject("nonpositive_risk")
         target_1 = poi_high + risk
         target_2 = min(major_high, poi_high + 2.0 * risk)
-        if target_2 < target_1 + 0.25 * risk or reaction_close > poi_high + 0.5 * atr:
-            return reject("invalid_target_spacing_or_chased")
+        if target_2 < target_1 + MIN_TARGET_SPACING_R * risk:
+            return reject("insufficient_target_spacing")
+        if reaction_close > poi_high + MAX_CHASE_DISTANCE_ATR * atr:
+            return reject("chased_price")
         reward_risk = (target_2 - poi_high) / risk
         zone_level = major_low
     else:
@@ -317,8 +323,10 @@ def make_trade_setup(
             return reject("nonpositive_risk")
         target_1 = poi_low - risk
         target_2 = max(major_low, poi_low - 2.0 * risk)
-        if target_2 > target_1 - 0.25 * risk or reaction_close < poi_low - 0.5 * atr:
-            return reject("invalid_target_spacing_or_chased")
+        if target_2 > target_1 - MIN_TARGET_SPACING_R * risk:
+            return reject("insufficient_target_spacing")
+        if reaction_close < poi_low - MAX_CHASE_DISTANCE_ATR * atr:
+            return reject("chased_price")
         reward_risk = (poi_low - target_2) / risk
         zone_level = major_high
 
@@ -333,10 +341,11 @@ def make_trade_setup(
         score += 1
     score = min(score, 10)
     evidence_groups = sum((bool(patterns), bool(swept), bool(has_order_block), pool_count >= 2))
-    # A single candle label or inferred zone alone is too weak to page users.
-    # Require a closed-candle break plus at least two separate confluence groups.
-    if score < 7 or evidence_groups < 2:
-        return reject("insufficient_confluence")
+    # Keep the closed-candle break, while allowing one independent confluence group.
+    if score < MIN_SETUP_CONFLUENCE_SCORE:
+        return reject("insufficient_confluence_score")
+    if evidence_groups < MIN_SETUP_EVIDENCE_GROUPS:
+        return reject("insufficient_evidence_groups")
     evidence = []
     if patterns:
         evidence.append(", ".join(patterns[:3]))
@@ -919,6 +928,8 @@ async def market_stream(
                             overlap_low = max(base_low, float(order_block["low"]))
                             overlap_high = min(base_high, float(order_block["high"]))
                             if overlap_low < overlap_high:
+                                if overlap_low > base_low or overlap_high < base_high:
+                                    count_diagnostic(symbol, "poi_order_block_refined")
                                 poi_low, poi_high = overlap_low, overlap_high
                         pool_pivots = summary["low_pivots"] if bias == "buyer" else summary["high_pivots"]
                         pool_reference = major_low if bias == "buyer" else major_high
@@ -928,7 +939,12 @@ async def market_stream(
                             if bias == "buyer" else
                             float(closed_bar["high"]) > major_high and float(closed_bar["close"]) < major_high
                         )
+                        structural_poi_touch = float(closed_bar["low"]) <= base_high and float(closed_bar["high"]) >= base_low
                         bar_overlaps_poi = float(closed_bar["low"]) <= poi_high and float(closed_bar["high"]) >= poi_low
+                        if structural_poi_touch:
+                            count_diagnostic(symbol, "structural_poi_touch")
+                            if not bar_overlaps_poi:
+                                count_diagnostic(symbol, "poi_touch_blocked_by_ob_refinement")
                         pending = track["pending_reaction"]
                         if pending and pending["structure_key"] == key:
                             pending["bars_waited"] += 1
@@ -969,14 +985,17 @@ async def market_stream(
                                 track["pending_reaction"] = None
                             else:
                                 count_diagnostic(symbol, "reaction_waiting_for_break")
-                        elif bar_overlaps_poi and ((bias == "buyer" and float(closed_bar["close"]) > major_low) or (bias == "seller" and float(closed_bar["close"]) < major_high)):
-                            count_diagnostic(symbol, "poi_reaction_started")
-                            track["pending_reaction"] = {
-                                "structure_key": key, "poi_low": poi_low, "poi_high": poi_high,
-                                "trigger_high": float(closed_bar["high"]), "trigger_low": float(closed_bar["low"]),
-                                "bars_waited": 0, "patterns": patterns, "swept": swept,
-                                "has_order_block": bool(order_block), "pool_count": pool_count,
-                            }
+                        elif bar_overlaps_poi:
+                            if (bias == "buyer" and float(closed_bar["close"]) > major_low) or (bias == "seller" and float(closed_bar["close"]) < major_high):
+                                count_diagnostic(symbol, "poi_reaction_started")
+                                track["pending_reaction"] = {
+                                    "structure_key": key, "poi_low": poi_low, "poi_high": poi_high,
+                                    "trigger_high": float(closed_bar["high"]), "trigger_low": float(closed_bar["low"]),
+                                    "bars_waited": 0, "patterns": patterns, "swept": swept,
+                                    "has_order_block": bool(order_block), "pool_count": pool_count,
+                                }
+                            else:
+                                count_diagnostic(symbol, "poi_touch_rejected_by_structure_close")
                         else:
                             count_diagnostic(symbol, "no_poi_touch")
                 finally:
