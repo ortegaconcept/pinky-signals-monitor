@@ -279,31 +279,37 @@ def make_trade_setup(
     bias: str, major_high: float, major_low: float, poi_low: float, poi_high: float,
     atr: float, reaction_close: float, timeframe: int, patterns: list[str], swept: bool,
     has_order_block: bool, pool_count: int, reaction_level: float,
+    diagnostics: dict[str, int] | None = None,
 ) -> dict[str, Any] | None:
     """Build conservative levels only after a closed candle clears the reaction trigger."""
-    if atr <= 0 or poi_low >= poi_high:
+    def reject(reason: str) -> None:
+        if diagnostics is not None:
+            diagnostics[reason] = diagnostics.get(reason, 0) + 1
         return None
+
+    if atr <= 0 or poi_low >= poi_high:
+        return reject("invalid_geometry")
     buffer = atr * 0.25
     if bias == "buyer":
         stop = major_low - buffer
         risk = poi_high - stop
         if risk <= 0:
-            return None
+            return reject("nonpositive_risk")
         target_1 = poi_high + risk
         target_2 = min(major_high, poi_high + 2.0 * risk)
         if target_2 < target_1 + 0.25 * risk or reaction_close > poi_high + 0.5 * atr:
-            return None
+            return reject("invalid_target_spacing_or_chased")
         reward_risk = (target_2 - poi_high) / risk
         zone_level = major_low
     else:
         stop = major_high + buffer
         risk = stop - poi_low
         if risk <= 0:
-            return None
+            return reject("nonpositive_risk")
         target_1 = poi_low - risk
         target_2 = max(major_low, poi_low - 2.0 * risk)
         if target_2 > target_1 - 0.25 * risk or reaction_close < poi_low - 0.5 * atr:
-            return None
+            return reject("invalid_target_spacing_or_chased")
         reward_risk = (poi_low - target_2) / risk
         zone_level = major_high
 
@@ -321,7 +327,7 @@ def make_trade_setup(
     # A single candle label or inferred zone alone is too weak to page users.
     # Require a closed-candle break plus at least two separate confluence groups.
     if score < 7 or evidence_groups < 2:
-        return None
+        return reject("insufficient_confluence")
     evidence = []
     if patterns:
         evidence.append(", ".join(patterns[:3]))
@@ -669,6 +675,24 @@ async def market_stream(
     open_trades_by_symbol: dict[str, list[dict]],
 ) -> None:
     """Monitor every enabled market through one shared Deriv WebSocket."""
+    diagnostics: dict[str, dict[str, int]] = {}
+
+    def count_diagnostic(symbol: str, reason: str) -> None:
+        counts = diagnostics.setdefault(symbol, {})
+        counts[reason] = counts.get(reason, 0) + 1
+
+    async def log_detector_diagnostics() -> None:
+        while True:
+            await asyncio.sleep(900)
+            snapshot = {symbol: dict(counts) for symbol, counts in diagnostics.items() if counts}
+            for counts in diagnostics.values():
+                counts.clear()
+            if snapshot:
+                LOG.info(
+                    "Closed-candle detector diagnostics (last 15 minutes): %s",
+                    json.dumps(snapshot, sort_keys=True, separators=(",", ":")),
+                )
+
     ws_url = DERIV_PUBLIC_WS_URL
     backoff = 2
     while True:
@@ -733,6 +757,7 @@ async def market_stream(
 
                 first_tick_symbols: set[str] = set()
                 keepalive_task = asyncio.create_task(keep_deriv_alive(ws), name="deriv-app-ping")
+                diagnostics_task = asyncio.create_task(log_detector_diagnostics(), name="detector-diagnostics")
                 try:
                     while True:
                         message = await ws.receive()
@@ -850,13 +875,21 @@ async def market_stream(
 
                         if closed_bar is None or int(closed_bar["epoch"]) <= int(track["last_closed_epoch"]):
                             continue
+                        count_diagnostic(symbol, "closed_bars")
                         track["last_closed_epoch"] = int(closed_bar["epoch"])
                         if skipped_gap:
+                            count_diagnostic(symbol, "gap_skipped")
                             track["pending_reaction"] = None
                             continue
-                        if not valid_structure or key is None or track["setup_sent_key"] == key:
+                        if not valid_structure or key is None:
+                            count_diagnostic(symbol, "no_directional_structure")
                             track["pending_reaction"] = None
                             continue
+                        if track["setup_sent_key"] == key:
+                            count_diagnostic(symbol, "same_structure_suppressed")
+                            track["pending_reaction"] = None
+                            continue
+                        count_diagnostic(symbol, "directional_structure")
 
                         bias = summary["bias"]
                         major_high, major_low = float(summary["major_high"]), float(summary["major_low"])
@@ -866,6 +899,7 @@ async def market_stream(
                             else (float(summary["upper_zone"]), major_high)
                         )
                         if base_low >= base_high:
+                            count_diagnostic(symbol, "invalid_poi_geometry")
                             track["pending_reaction"] = None
                             continue
                         closed_candles = candles[:-1]
@@ -890,9 +924,11 @@ async def market_stream(
                         if pending and pending["structure_key"] == key:
                             pending["bars_waited"] += 1
                             if (bias == "buyer" and float(closed_bar["close"]) <= major_low) or (bias == "seller" and float(closed_bar["close"]) >= major_high):
+                                count_diagnostic(symbol, "reaction_invalidated")
                                 track["pending_reaction"] = None
                                 continue
                             if bar_overlaps_poi:
+                                count_diagnostic(symbol, "reaction_poi_retouch")
                                 pending["patterns"] = sorted(set(pending["patterns"] + patterns))
                                 pending["swept"] = pending["swept"] or swept
                                 pending["has_order_block"] = pending["has_order_block"] or bool(order_block)
@@ -906,28 +942,38 @@ async def market_stream(
                                 float(closed_bar["close"]) < float(pending["trigger_low"]) and float(closed_bar["close"]) < float(closed_bar["open"])
                             )
                             if broken_trigger:
+                                count_diagnostic(symbol, "reaction_break_confirmed")
                                 reaction_level = float(pending["trigger_high"] if bias == "buyer" else pending["trigger_low"])
                                 setup = make_trade_setup(
                                     bias, major_high, major_low, float(pending["poi_low"]), float(pending["poi_high"]),
                                     atr, float(closed_bar["close"]), timeframe, pending["patterns"], pending["swept"],
                                     pending["has_order_block"], pending["pool_count"], reaction_level,
+                                    diagnostics=diagnostics.setdefault(symbol, {}),
                                 )
                                 track["pending_reaction"] = None
                                 if setup:
+                                    count_diagnostic(symbol, "setup_queued")
                                     queue_signal(instrument, key, setup)
                                     track["setup_sent_key"] = key
                             elif pending["bars_waited"] >= 3:
+                                count_diagnostic(symbol, "reaction_expired")
                                 track["pending_reaction"] = None
+                            else:
+                                count_diagnostic(symbol, "reaction_waiting_for_break")
                         elif bar_overlaps_poi and ((bias == "buyer" and float(closed_bar["close"]) > major_low) or (bias == "seller" and float(closed_bar["close"]) < major_high)):
+                            count_diagnostic(symbol, "poi_reaction_started")
                             track["pending_reaction"] = {
                                 "structure_key": key, "poi_low": poi_low, "poi_high": poi_high,
                                 "trigger_high": float(closed_bar["high"]), "trigger_low": float(closed_bar["low"]),
                                 "bars_waited": 0, "patterns": patterns, "swept": swept,
                                 "has_order_block": bool(order_block), "pool_count": pool_count,
                             }
+                        else:
+                            count_diagnostic(symbol, "no_poi_touch")
                 finally:
                     keepalive_task.cancel()
-                    await asyncio.gather(keepalive_task, return_exceptions=True)
+                    diagnostics_task.cancel()
+                    await asyncio.gather(keepalive_task, diagnostics_task, return_exceptions=True)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -941,6 +987,7 @@ async def market_stream(
 async def emit_signal(api: Api, instrument: dict, key: str, setup: dict[str, Any]) -> None:
     symbol = str(instrument["symbol"])
     dedupe = f"{symbol}:setup_confirmed:{key}"[:190]
+    LOG.info("Submitting confirmed setup to Signals API: symbol=%s bias=%s", symbol, setup["bias"])
     result = await api.request("worker_signal", "POST", {
         "symbol": symbol, "signal_type": "setup_confirmed", "bias": setup["bias"], "dedupe_key": dedupe,
         "price": f"{setup['price']:.10f}", "zone_price": f"{setup['zone_price']:.10f}",
@@ -951,7 +998,10 @@ async def emit_signal(api: Api, instrument: dict, key: str, setup: dict[str, Any
         "setup_context": setup["setup_context"], "message": setup["message"],
     })
     if result.get("signal_id"):
+        LOG.info("Confirmed setup saved: signal_id=%s symbol=%s", result["signal_id"], symbol)
         await deliver_push(api, int(result["signal_id"]), int(instrument["id"]), setup["message"], str(instrument["display_name"]))
+    else:
+        LOG.warning("Signals API did not return a signal ID for confirmed setup: symbol=%s", symbol)
 
 
 async def monitor_loop(run_seconds: int = 85800) -> None:
