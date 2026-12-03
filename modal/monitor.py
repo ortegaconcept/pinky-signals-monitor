@@ -24,17 +24,18 @@ API_MAX_ATTEMPTS = 3
 LOG = logging.getLogger("pinky_signals_monitor")
 
 DEFAULT_ZONE_ATR_MULTIPLIER = 0.25
-CALIBRATED_ZONE_ATR_FLOOR = 0.50
+STRUCTURE_TIMEFRAME_SECONDS = 1800
+EXECUTION_TIMEFRAME_SECONDS = 300
+STRUCTURE_LOOKBACK_CANDLES = 48
 MIN_TARGET_SPACING_R = 0.10
 MAX_CHASE_DISTANCE_ATR = 0.75
-MIN_SETUP_CONFLUENCE_SCORE = 8
-MIN_SETUP_EVIDENCE_GROUPS = 2
+MIN_SETUP_CONFLUENCE_SCORE = 6
+MIN_SETUP_EVIDENCE_GROUPS = 1
 
 
 def effective_zone_atr_multiplier(configured: Any) -> float:
-    """Widen configured POI bands to the calibrated minimum without narrowing custom bands."""
-    value = float(configured or DEFAULT_ZONE_ATR_MULTIPLIER)
-    return max(value, CALIBRATED_ZONE_ATR_FLOOR)
+    """Use configured POI width while preserving the working 0.25 ATR default."""
+    return float(configured or DEFAULT_ZONE_ATR_MULTIPLIER)
 
 
 def api_base() -> str:
@@ -191,6 +192,36 @@ def analyze(candles: list[dict[str, float]], price: float, strength: int, zone_m
     }
 
 
+def analyze_major_structure(
+    candles: list[dict[str, float]], price: float, strength: int, zone_multiplier: float,
+) -> dict[str, Any]:
+    """Return trailing 24-hour M30 extremes and confirmed swing context."""
+    bars = candles[-(STRUCTURE_LOOKBACK_CANDLES + 1):]
+    summary = analyze(bars, price, max(2, strength), zone_multiplier)
+    closed = bars[:-1]
+    if len(closed) < STRUCTURE_LOOKBACK_CANDLES:
+        return summary
+    recent = closed[-STRUCTURE_LOOKBACK_CANDLES:]
+    major_high = max(float(bar["high"]) for bar in recent)
+    major_low = min(float(bar["low"]) for bar in recent)
+    atr = summary.get("atr")
+    if atr is None or float(atr) <= 0 or major_low >= major_high:
+        return summary
+    radius = max(float(atr) * zone_multiplier, float(atr) * 0.05)
+    near_candidates = []
+    if abs(price - major_high) <= radius:
+        near_candidates.append((abs(price - major_high), "near_major_high"))
+    if abs(price - major_low) <= radius:
+        near_candidates.append((abs(price - major_low), "near_major_low"))
+    summary.update({
+        "major_high": major_high, "major_low": major_low,
+        "upper_zone": major_high - radius, "lower_zone": major_low + radius,
+        "near": min(near_candidates)[1] if near_candidates else None,
+        "structure_timeframe_seconds": STRUCTURE_TIMEFRAME_SECONDS,
+        "structure_lookback_candles": len(recent),
+    })
+    return summary
+
 def candle_patterns(bars: list[dict[str, float]], bias: str) -> list[str]:
     """Recognize common reversal/continuation patterns from completed OHLC bars."""
     if not bars:
@@ -207,6 +238,8 @@ def candle_patterns(bars: list[dict[str, float]], bias: str) -> list[str]:
     if bias == "buyer":
         if close >= op and lower_wick >= 2.0 * effective_body and upper_wick <= 0.8 * effective_body:
             names.append("hammer")
+        if close >= op and upper_wick >= 2.0 * effective_body and lower_wick <= 0.8 * effective_body:
+            names.append("inverted hammer")
         if len(bars) >= 2:
             previous = bars[-2]
             previous_open, previous_close = float(previous["open"]), float(previous["close"])
@@ -227,6 +260,8 @@ def candle_patterns(bars: list[dict[str, float]], bias: str) -> list[str]:
     elif bias == "seller":
         if close <= op and upper_wick >= 2.0 * effective_body and lower_wick <= 0.8 * effective_body:
             names.append("shooting star")
+        if close <= op and lower_wick >= 2.0 * effective_body and upper_wick <= 0.8 * effective_body:
+            names.append("hanging man")
         if len(bars) >= 2:
             previous = bars[-2]
             previous_open, previous_close = float(previous["open"]), float(previous["close"])
@@ -277,6 +312,63 @@ def find_order_block(
     return None
 
 
+def find_m30_pois(
+    candles: list[dict[str, float]], major: dict[str, Any], zone_multiplier: float,
+) -> list[dict[str, Any]]:
+    """Collect 24-hour M30 extreme, displacement-backed order-block, and active FVG zones."""
+    closed = candles[:-1]
+    atr = float(major.get("atr") or 0)
+    major_high, major_low = major.get("major_high"), major.get("major_low")
+    if atr <= 0 or major_high is None or major_low is None:
+        return []
+    radius = max(atr * zone_multiplier, atr * 0.05)
+    pois: list[dict[str, Any]] = [
+        {"bias": "buyer", "low": float(major_low), "high": float(major_low) + radius,
+         "source": "M30 major low", "quality": 3},
+        {"bias": "seller", "low": float(major_high) - radius, "high": float(major_high),
+         "source": "M30 major high", "quality": 3},
+    ]
+    recent = closed[-STRUCTURE_LOOKBACK_CANDLES:]
+    if len(recent) < 4:
+        return pois
+    # Recent displacement-backed order blocks; discard blocks invalidated by a later close.
+    for index in range(len(recent) - 2, max(-1, len(recent) - 25), -1):
+        bar = recent[index]
+        op, close = float(bar["open"]), float(bar["close"])
+        following = recent[index + 1:min(index + 4, len(recent))]
+        if close < op:
+            low, high = float(bar["low"]), op
+            displaced = any(float(item["close"]) >= float(bar["high"]) + atr * 0.20 for item in following)
+            invalidated = any(float(item["close"]) < low for item in recent[index + 1:])
+            bias, source = "buyer", "M30 bullish order block"
+        elif close > op:
+            low, high = op, float(bar["high"])
+            displaced = any(float(item["close"]) <= float(bar["low"]) - atr * 0.20 for item in following)
+            invalidated = any(float(item["close"]) > high for item in recent[index + 1:])
+            bias, source = "seller", "M30 bearish order block"
+        else:
+            continue
+        if displaced and not invalidated and low < high:
+            pois.append({"bias": bias, "low": low, "high": high, "source": source, "quality": 2})
+            if sum(1 for poi in pois if poi["source"] == source) >= 3:
+                break
+    # Three-candle gaps remain candidates unless a later M30 close filled through them.
+    for index in range(max(0, len(recent) - 24), len(recent) - 2):
+        first, third = recent[index], recent[index + 2]
+        if float(third["low"]) > float(first["high"]):
+            low, high, bias = float(first["high"]), float(third["low"]), "buyer"
+            invalidated = any(float(item["close"]) < low for item in recent[index + 3:])
+            source = "M30 bullish fair value gap"
+        elif float(third["high"]) < float(first["low"]):
+            low, high, bias = float(third["high"]), float(first["low"]), "seller"
+            invalidated = any(float(item["close"]) > high for item in recent[index + 3:])
+            source = "M30 bearish fair value gap"
+        else:
+            continue
+        if not invalidated and low < high:
+            pois.append({"bias": bias, "low": low, "high": high, "source": source, "quality": 1})
+    return pois
+
 def liquidity_pool_count(pivots: list[float], reference: float, tolerance: float) -> int:
     """Count confirmed fractal levels clustered near a possible equal-high/low pool."""
     if not pivots or tolerance <= 0:
@@ -292,20 +384,20 @@ def structure_key(bias: str, major_high: float, major_low: float, pip_size: floa
 def make_trade_setup(
     bias: str, major_high: float, major_low: float, poi_low: float, poi_high: float,
     atr: float, reaction_close: float, timeframe: int, patterns: list[str], swept: bool,
-    has_order_block: bool, pool_count: int, reaction_level: float,
+    poi_source: str, reaction_level: float,
     diagnostics: dict[str, int] | None = None,
 ) -> dict[str, Any] | None:
-    """Build conservative levels only after a closed candle clears the reaction trigger."""
+    """Build M5 execution levels after a closed-candle reaction at an M30 point of interest."""
     def reject(reason: str) -> None:
         if diagnostics is not None:
             diagnostics[reason] = diagnostics.get(reason, 0) + 1
         return None
 
-    if atr <= 0 or poi_low >= poi_high:
-        return reject("invalid_geometry")
-    buffer = atr * 0.25
+    if atr <= 0 or poi_low >= poi_high or not (patterns or swept):
+        return reject("invalid_or_unconfirmed_poi")
+    buffer = atr * 0.20
     if bias == "buyer":
-        stop = major_low - buffer
+        stop = poi_low - buffer
         risk = poi_high - stop
         if risk <= 0:
             return reject("nonpositive_risk")
@@ -316,9 +408,9 @@ def make_trade_setup(
         if reaction_close > poi_high + MAX_CHASE_DISTANCE_ATR * atr:
             return reject("chased_price")
         reward_risk = (target_2 - poi_high) / risk
-        zone_level = major_low
+        zone_level = poi_low
     else:
-        stop = major_high + buffer
+        stop = poi_high + buffer
         risk = stop - poi_low
         if risk <= 0:
             return reject("nonpositive_risk")
@@ -329,41 +421,29 @@ def make_trade_setup(
         if reaction_close < poi_low - MAX_CHASE_DISTANCE_ATR * atr:
             return reject("chased_price")
         reward_risk = (poi_low - target_2) / risk
-        zone_level = major_high
+        zone_level = poi_high
 
-    score = 2 + 1 + 1  # aligned structure, confirmed fractal POI, and closed-candle break
+    score = 6  # M30 structure, qualified POI, and closed M5 break confirmation
     if patterns:
         score += 2
     if swept:
         score += 2
-    if has_order_block:
-        score += 2
-    if pool_count >= 2:
-        score += 1
     score = min(score, 10)
-    evidence_groups = sum((bool(patterns), bool(swept), bool(has_order_block), pool_count >= 2))
-    # Keep the closed-candle break and require two independent evidence groups.
-    if score < MIN_SETUP_CONFLUENCE_SCORE:
-        return reject("insufficient_confluence_score")
-    if evidence_groups < MIN_SETUP_EVIDENCE_GROUPS:
-        return reject("insufficient_evidence_groups")
-    evidence = []
+    evidence_groups = 1 + int(bool(patterns)) + int(swept)
+    if score < MIN_SETUP_CONFLUENCE_SCORE or evidence_groups < MIN_SETUP_EVIDENCE_GROUPS:
+        return reject("insufficient_confluence")
+    evidence = [poi_source]
     if patterns:
         evidence.append(", ".join(patterns[:3]))
     if swept:
         evidence.append("liquidity sweep and reclaim")
-    if has_order_block:
-        evidence.append("displacement-backed order-block proxy")
-    if pool_count >= 2:
-        shape = "double-bottom / equal-low" if bias == "buyer" else "double-top / equal-high"
-        evidence.append(f"{shape} liquidity pool ({pool_count} confirmed fractals)")
     context = (
-        f"{bias.title()} structure at a confirmed fractal POI; reaction confirmed by a later closed candle beyond "
-        f"{price_text(reaction_level)}. Confluence: {', '.join(evidence)}. "
-        "Order blocks and liquidity pools are inferred from OHLC candles, not live order-book data."
+        f"{bias.title()} setup at {poi_source}; M30 structure with M5 reaction confirmed by a later closed candle "
+        f"beyond {price_text(reaction_level)}. Confluence: {', '.join(evidence)}. "
+        "Order blocks and fair value gaps are inferred from OHLC candles, not live order-book data."
     )
     message = (
-        f"{bias.title()} setup confirmed on the {max(1, timeframe // 60)}-minute chart. "
+        f"{bias.title()} setup confirmed: M30 structure, M5 execution. "
         f"Entry area on a retest {price_text(poi_low)}–{price_text(poi_high)}; invalidation {price_text(stop)}; "
         f"targets {price_text(target_1)} and {price_text(target_2)}; confluence {score}/10. "
         "Do not chase outside the entry area; verify the levels and risk before acting."
@@ -372,10 +452,10 @@ def make_trade_setup(
         "bias": bias, "price": reaction_close, "zone_price": zone_level,
         "entry_low": poi_low, "entry_high": poi_high, "stop_loss": stop,
         "target_1": target_1, "target_2": target_2, "risk_reward": reward_risk,
-        "confluence_score": score, "evidence_groups": evidence_groups, "timeframe_seconds": timeframe,
+        "confluence_score": score, "evidence_groups": evidence_groups,
+        "timeframe_seconds": timeframe, "entry_tolerance": atr * 0.20,
         "setup_context": context[:500], "message": message[:500],
     }
-
 
 def make_continuation_setup(
     bias: str, broken_level: float, retest_low: float, retest_high: float,
@@ -436,12 +516,17 @@ def make_continuation_setup(
 
 
 def setup_already_resolved(setup: dict[str, Any], live_price: float) -> str | None:
-    """Reject a proposed setup if the current quote has already reached its stop or first target."""
+    """Reject stale setups outside the entry band or already at their stop/first target."""
     if not math.isfinite(live_price):
         return None
     bias = str(setup.get("bias") or "").lower()
     stop = float(setup.get("stop_loss") or 0)
     target_1 = float(setup.get("target_1") or 0)
+    entry_low = float(setup.get("entry_low") or 0)
+    entry_high = float(setup.get("entry_high") or 0)
+    tolerance = float(setup.get("entry_tolerance") or 0)
+    if live_price < entry_low - tolerance or live_price > entry_high + tolerance:
+        return "entry_zone_missed"
     if bias == "buyer":
         if live_price <= stop:
             return "invalidation"
@@ -453,7 +538,6 @@ def setup_already_resolved(setup: dict[str, Any], live_price: float) -> str | No
         if live_price <= target_1:
             return "target_1"
     return None
-
 
 def mysql_datetime(epoch: int | float) -> str:
     return datetime.fromtimestamp(float(epoch), timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
@@ -697,33 +781,51 @@ async def fetch_candle_history(ws: aiohttp.ClientWebSocketResponse, symbol: str,
             "epoch": int(item["epoch"]), "open": float(item["open"]), "high": float(item["high"]),
             "low": float(item["low"]), "close": float(item["close"]),
         } for item in candles]
-
+def update_live_candle(
+    candles: list[dict[str, float]], price: float, epoch: int, timeframe: int, max_candles: int,
+) -> tuple[list[dict[str, float]], dict[str, float] | None, bool]:
+    """Update a live candle from a quote and return the bar that just closed, if any."""
+    candle_epoch = epoch - epoch % timeframe
+    closed_bar = None
+    skipped_gap = False
+    if candles and int(candles[-1]["epoch"]) == candle_epoch:
+        current = candles[-1]
+        current["high"] = max(float(current["high"]), price)
+        current["low"] = min(float(current["low"]), price)
+        current["close"] = price
+    else:
+        if candles:
+            closed_bar = dict(candles[-1])
+            skipped_gap = candle_epoch - int(closed_bar["epoch"]) > timeframe * 2
+        candles.append({"epoch": candle_epoch, "open": price, "high": price, "low": price, "close": price})
+        candles = candles[-max_candles:]
+    return candles, closed_bar, skipped_gap
 
 async def load_candle_histories(
     ws: aiohttp.ClientWebSocketResponse,
     instruments: list[dict],
-) -> tuple[dict[str, list[dict[str, float]]], dict[str, str]]:
-    """Load candle history for many markets over the shared Deriv socket."""
-    pending: dict[int, str] = {}
-    histories: dict[str, list[dict[str, float]]] = {}
+) -> tuple[dict[str, dict[int, list[dict[str, float]]]], dict[str, str]]:
+    """Load M5 execution and M30 structure candles for each enabled market."""
+    pending: dict[int, tuple[str, int]] = {}
+    histories: dict[str, dict[int, list[dict[str, float]]]] = {}
     errors: dict[str, str] = {}
-
     for instrument in instruments:
         symbol = str(instrument["symbol"])
-        req_id = secrets.randbelow(1_000_000_000) + 1
-        while req_id in pending:
+        requested_m5 = min(1000, max(120, int(instrument.get("lookback_candles") or 120)))
+        requests = (
+            (EXECUTION_TIMEFRAME_SECONDS, requested_m5),
+            (STRUCTURE_TIMEFRAME_SECONDS, max(STRUCTURE_LOOKBACK_CANDLES + 8, min(120, (requested_m5 + 5) // 6))),
+        )
+        for timeframe, count in requests:
             req_id = secrets.randbelow(1_000_000_000) + 1
-        pending[req_id] = symbol
-        await ws.send_json({
-            "ticks_history": symbol,
-            "count": min(1000, max(30, int(instrument.get("lookback_candles") or 120))),
-            "end": "latest",
-            "style": "candles",
-            "granularity": int(instrument.get("timeframe_seconds") or 300),
-            "req_id": req_id,
-        })
-        # Pace requests rather than sending a burst for every enabled market.
-        await asyncio.sleep(0.12)
+            while req_id in pending:
+                req_id = secrets.randbelow(1_000_000_000) + 1
+            pending[req_id] = (symbol, timeframe)
+            await ws.send_json({
+                "ticks_history": symbol, "count": count, "end": "latest",
+                "style": "candles", "granularity": timeframe, "req_id": req_id,
+            })
+            await asyncio.sleep(0.12)
 
     deadline = time.monotonic() + 90
     while pending and time.monotonic() < deadline:
@@ -739,23 +841,21 @@ async def load_candle_histories(
         req_id = response.get("req_id")
         if req_id not in pending:
             continue
-        symbol = pending.pop(req_id)
+        symbol, timeframe = pending.pop(req_id)
         if response.get("error"):
-            errors[symbol] = str(response["error"].get("message", "ticks_history failed"))[:450]
+            errors[f"{symbol}:{timeframe}"] = str(response["error"].get("message", "ticks_history failed"))[:450]
             continue
         raw_candles = response.get("candles") or response.get("history", {}).get("candles") or []
         try:
-            histories[symbol] = [{
+            histories.setdefault(symbol, {})[timeframe] = [{
                 "epoch": int(item["epoch"]), "open": float(item["open"]), "high": float(item["high"]),
                 "low": float(item["low"]), "close": float(item["close"]),
             } for item in raw_candles]
         except (KeyError, TypeError, ValueError) as exc:
-            errors[symbol] = f"Invalid candle history returned by Deriv: {exc}"[:450]
-
-    for req_id, symbol in pending.items():
-        errors[symbol] = "Deriv did not return candle history within 90 seconds."
+            errors[f"{symbol}:{timeframe}"] = f"Invalid Deriv candle history: {exc}"[:450]
+    for symbol, timeframe in pending.values():
+        errors[f"{symbol}:{timeframe}"] = "Deriv did not return candle history within 90 seconds."
     return histories, errors
-
 
 async def keep_deriv_alive(ws: aiohttp.ClientWebSocketResponse) -> None:
     """Send Deriv's application-level ping on the shared public socket."""
@@ -771,7 +871,7 @@ async def market_stream(
     state_by_id: dict[int, dict],
     open_trades_by_symbol: dict[str, list[dict]],
 ) -> None:
-    """Monitor every enabled market through one shared Deriv WebSocket."""
+    """Monitor M30 structure and confirm actionable reversals on closed M5 candles."""
     diagnostics: dict[str, dict[str, int]] = {}
 
     def count_diagnostic(symbol: str, reason: str) -> None:
@@ -785,12 +885,9 @@ async def market_stream(
             for counts in diagnostics.values():
                 counts.clear()
             if snapshot:
-                LOG.info(
-                    "Closed-candle detector diagnostics (last 15 minutes): %s",
-                    json.dumps(snapshot, sort_keys=True, separators=(",", ":")),
-                )
+                LOG.info("M30/M5 detector diagnostics (last 15 minutes): %s",
+                         json.dumps(snapshot, sort_keys=True, separators=(",", ":")))
 
-    ws_url = DERIV_PUBLIC_WS_URL
     backoff = 2
     while True:
         started = time.monotonic()
@@ -801,12 +898,13 @@ async def market_stream(
                 "status": "starting", "bias": "neutral", "started_monotonic": started,
             }
         try:
-            async with session.ws_connect(ws_url, heartbeat=25, receive_timeout=90, max_msg_size=2**20) as ws:
+            async with session.ws_connect(
+                DERIV_PUBLIC_WS_URL, heartbeat=25, receive_timeout=90, max_msg_size=2**20
+            ) as ws:
                 available_symbols = await request_active_symbols(ws)
-                candidates: list[dict] = []
+                candidates = []
                 for instrument in instruments:
-                    instrument_id = int(instrument["id"])
-                    symbol = str(instrument["symbol"])
+                    instrument_id, symbol = int(instrument["id"]), str(instrument["symbol"])
                     if symbol not in available_symbols:
                         state_by_id[instrument_id].update({
                             "status": "error", "last_error": "Symbol is not present in Deriv active_symbols.",
@@ -817,27 +915,27 @@ async def market_stream(
                 active: dict[str, dict] = {}
                 runtime: dict[str, dict[str, Any]] = {}
                 for instrument in candidates:
-                    instrument_id = int(instrument["id"])
-                    symbol = str(instrument["symbol"])
-                    candles = histories.get(symbol, [])
-                    if symbol in history_errors or len(candles) < 20:
-                        reason = history_errors.get(symbol) or f"Deriv returned only {len(candles)} candles; at least 20 are required."
+                    instrument_id, symbol = int(instrument["id"]), str(instrument["symbol"])
+                    symbol_history = histories.get(symbol, {})
+                    m5, m30 = symbol_history.get(EXECUTION_TIMEFRAME_SECONDS, []), symbol_history.get(STRUCTURE_TIMEFRAME_SECONDS, [])
+                    error = history_errors.get(f"{symbol}:{EXECUTION_TIMEFRAME_SECONDS}") or history_errors.get(f"{symbol}:{STRUCTURE_TIMEFRAME_SECONDS}")
+                    if error or len(m5) < 20 or len(m30) < STRUCTURE_LOOKBACK_CANDLES + 1:
+                        reason = error or f"Insufficient history: M5={len(m5)}, M30={len(m30)}; need at least 20 and {STRUCTURE_LOOKBACK_CANDLES + 1} candles."
                         state_by_id[instrument_id].update({"status": "error", "last_error": reason[:490]})
                         continue
                     active[symbol] = instrument
                     runtime[symbol] = {
-                        "candles": candles, "structure_key": None, "pending_reaction": None,
-                        "pending_break_retest": None, "setup_sent_key": None, "last_closed_epoch": 0,
+                        "m5": m5, "m30": m30, "pending_reaction": None,
+                        "structure_key": None, "last_closed_m5_epoch": 0, "sent_slots": set(),
                     }
-
                 if not active:
-                    raise RuntimeError("No enabled instruments returned enough Deriv candle history.")
+                    raise RuntimeError("No enabled instruments returned sufficient M5 and M30 candle history.")
 
                 await ws.send_json({
                     "ticks": list(active.keys()), "subscribe": 1,
                     "req_id": secrets.randbelow(1_000_000_000) + 1,
                 })
-                LOG.info("Subscribed to live ticks for %d of %d enabled instruments", len(active), len(candidates))
+                LOG.info("M30 structure + M5 execution active for %d of %d enabled instruments", len(active), len(candidates))
                 backoff = 2
                 signal_tasks: set[asyncio.Task] = set()
 
@@ -846,16 +944,18 @@ async def market_stream(
                         error = finished.exception()
                         LOG.error("Signal delivery task failed: %s", error, exc_info=(type(error), error, error.__traceback__))
 
-                def queue_signal(instrument: dict, key: str, setup: dict[str, Any], live_price: float) -> None:
+                def queue_signal(instrument: dict, key: str, setup: dict[str, Any], live_price: float) -> bool:
                     resolved = setup_already_resolved(setup, live_price)
                     if resolved:
-                        count_diagnostic(str(instrument["symbol"]), f"signal_not_sent_live_{resolved}")
-                        LOG.info("Skipping setup already resolved at live quote: symbol=%s reason=%s", instrument["symbol"], resolved)
-                        return
+                        count_diagnostic(str(instrument["symbol"]), f"signal_not_sent_{resolved}")
+                        LOG.info("Ignoring non-actionable M5 confirmation: symbol=%s reason=%s",
+                                 instrument["symbol"], resolved)
+                        return False
                     task = asyncio.create_task(emit_signal(api, instrument, key, setup))
                     signal_tasks.add(task)
                     task.add_done_callback(signal_tasks.discard)
                     task.add_done_callback(log_signal_failure)
+                    return True
 
                 first_tick_symbols: set[str] = set()
                 keepalive_task = asyncio.create_task(keep_deriv_alive(ws), name="deriv-app-ping")
@@ -881,22 +981,17 @@ async def market_stream(
                             first_tick_symbols.add(symbol)
                             LOG.info("Received first live Deriv tick for %s", symbol)
                         instrument_id = int(instrument["id"])
-                        timeframe = int(instrument.get("timeframe_seconds") or 300)
-                        count = int(instrument.get("lookback_candles") or 120)
-                        strength = int(instrument.get("swing_strength") or 3)
-                        zone_multiplier = effective_zone_atr_multiplier(instrument.get("zone_atr_multiplier"))
-                        track = runtime[symbol]
-                        candles = track["candles"]
                         price, epoch = float(tick["quote"]), int(tick["epoch"])
-                        epoch_is_fresh = int(time.time()) - 90 <= epoch <= int(time.time()) + 10
-                        if not epoch_is_fresh:
+                        if not (int(time.time()) - 90 <= epoch <= int(time.time()) + 10):
                             state_by_id[instrument_id].update({
                                 "instrument_id": instrument_id, "symbol": symbol, "status": "stale",
-                                "price_time": mysql_datetime(epoch), "last_error": "Deriv tick timestamp is outside the live freshness window.",
+                                "price_time": mysql_datetime(epoch),
+                                "last_error": "Deriv tick timestamp is outside the live freshness window.",
                             })
-                            track["pending_reaction"] = None
+                            runtime[symbol]["pending_reaction"] = None
                             continue
-                        # Record target/stop outcomes from fresh live ticks after the user marks a fill.
+
+                        # Record outcomes only for trades the user explicitly marked executed.
                         for trade in list(open_trades_by_symbol.get(symbol, [])):
                             bias = str(trade.get("bias") or "").lower()
                             if bias not in ("buyer", "seller"):
@@ -908,14 +1003,11 @@ async def market_stream(
                             if stop_reached:
                                 try:
                                     completed, _ = await record_trade_outcome(api, trade, "stop_hit", price)
-                                    if completed:
-                                        active_trades = open_trades_by_symbol.get(symbol, [])
-                                        if trade in active_trades:
-                                            active_trades.remove(trade)
+                                    if completed and trade in open_trades_by_symbol.get(symbol, []):
+                                        open_trades_by_symbol[symbol].remove(trade)
                                 except Exception:
-                                    LOG.exception("Could not record stop outcome for signal %s user %s", trade.get("signal_id"), trade.get("user_id"))
+                                    LOG.exception("Could not record stop outcome for signal %s", trade.get("signal_id"))
                                 continue
-
                             target_1_reached = price >= target_1 if bias == "buyer" else price <= target_1
                             target_2_reached = price >= target_2 if bias == "buyer" else price <= target_2
                             if target_1_reached and not bool(trade.get("target_1_hit")):
@@ -924,308 +1016,168 @@ async def market_stream(
                                     if completed:
                                         trade["target_1_hit"] = True
                                 except Exception:
-                                    LOG.exception("Could not record target 1 outcome for signal %s user %s", trade.get("signal_id"), trade.get("user_id"))
+                                    LOG.exception("Could not record target 1 outcome for signal %s", trade.get("signal_id"))
                             if target_2_reached and bool(trade.get("target_1_hit")):
                                 try:
                                     completed, _ = await record_trade_outcome(api, trade, "target_2_hit", price)
-                                    if completed:
-                                        active_trades = open_trades_by_symbol.get(symbol, [])
-                                        if trade in active_trades:
-                                            active_trades.remove(trade)
+                                    if completed and trade in open_trades_by_symbol.get(symbol, []):
+                                        open_trades_by_symbol[symbol].remove(trade)
                                 except Exception:
-                                    LOG.exception("Could not record target 2 outcome for signal %s user %s", trade.get("signal_id"), trade.get("user_id"))
+                                    LOG.exception("Could not record target 2 outcome for signal %s", trade.get("signal_id"))
 
-                        candle_epoch = epoch - (epoch % timeframe)
-                        closed_bar = None
-                        skipped_gap = False
-                        if candles and int(candles[-1]["epoch"]) == candle_epoch:
-                            current = candles[-1]
-                            current["high"] = max(float(current["high"]), price)
-                            current["low"] = min(float(current["low"]), price)
-                            current["close"] = price
-                        else:
-                            if candles:
-                                closed_bar = dict(candles[-1])
-                                gap = candle_epoch - int(closed_bar["epoch"])
-                                skipped_gap = gap > timeframe * 2
-                            candles.append({"epoch": candle_epoch, "open": price, "high": price, "low": price, "close": price})
-                            track["candles"] = candles[-max(count, 40):]
-                            candles = track["candles"]
-
-                        summary = analyze(candles, price, strength, zone_multiplier)
+                        track = runtime[symbol]
+                        track["m5"], closed_m5, gap_m5 = update_live_candle(
+                            track["m5"], price, epoch, EXECUTION_TIMEFRAME_SECONDS, 240
+                        )
+                        track["m30"], _, gap_m30 = update_live_candle(
+                            track["m30"], price, epoch, STRUCTURE_TIMEFRAME_SECONDS, 100
+                        )
+                        major = analyze_major_structure(
+                            track["m30"], price, int(instrument.get("swing_strength") or 3),
+                            effective_zone_atr_multiplier(instrument.get("zone_atr_multiplier")),
+                        )
                         state_by_id[instrument_id].update({
-                            "instrument_id": instrument_id, "symbol": symbol, "status": "connected", "price": price,
-                            "price_time": mysql_datetime(epoch), "last_tick_epoch": epoch,
-                            "bias": summary["bias"], "bias_reason": summary["reason"],
-                            "major_high": summary["major_high"], "major_low": summary["major_low"],
-                            "upper_zone": summary["upper_zone"], "lower_zone": summary["lower_zone"],
-                            "atr": summary["atr"], "last_error": None,
+                            "instrument_id": instrument_id, "symbol": symbol, "status": "connected",
+                            "price": price, "price_time": mysql_datetime(epoch), "last_tick_epoch": epoch,
+                            "bias": major["bias"], "bias_reason": major["reason"],
+                            "major_high": major["major_high"], "major_low": major["major_low"],
+                            "upper_zone": major["upper_zone"], "lower_zone": major["lower_zone"],
+                            "atr": major["atr"], "last_error": None,
                         })
-                        valid_structure = (
-                            summary["bias"] in ("buyer", "seller")
-                            and summary["major_high"] is not None and summary["major_low"] is not None
-                            and summary["atr"] is not None and summary["atr"] > 0
+                        if closed_m5 is None or int(closed_m5["epoch"]) <= track["last_closed_m5_epoch"]:
+                            continue
+                        track["last_closed_m5_epoch"] = int(closed_m5["epoch"])
+                        count_diagnostic(symbol, "closed_m5_bars")
+                        if gap_m5 or gap_m30:
+                            count_diagnostic(symbol, "candle_gap_reset")
+                            track["pending_reaction"] = None
+                            continue
+                        major_high, major_low = major.get("major_high"), major.get("major_low")
+                        if major_high is None or major_low is None or major.get("atr") is None:
+                            count_diagnostic(symbol, "waiting_for_m30_structure")
+                            track["pending_reaction"] = None
+                            continue
+                        major_high, major_low = float(major_high), float(major_low)
+                        range_key = structure_key("M30", major_high, major_low, float(instrument.get("pip_size") or 1e-8))
+                        if range_key != track["structure_key"]:
+                            track["structure_key"] = range_key
+                            track["pending_reaction"] = None
+                            track["sent_slots"] = set()
+                        if len(track["sent_slots"]) > 96:
+                            track["sent_slots"].clear()
+
+                        m5_closed = track["m5"][:-1]
+                        execution = analyze(track["m5"], price, 2, 0.25)
+                        atr = float(execution.get("atr") or 0)
+                        if atr <= 0:
+                            atr = float(major["atr"]) * 0.15
+                        if atr <= 0:
+                            count_diagnostic(symbol, "invalid_m5_atr")
+                            track["pending_reaction"] = None
+                            continue
+                        pois = find_m30_pois(
+                            track["m30"], major,
+                            effective_zone_atr_multiplier(instrument.get("zone_atr_multiplier")),
                         )
-                        key = structure_key(
-                            summary["bias"], float(summary["major_high"]), float(summary["major_low"]),
-                            float(instrument.get("pip_size") or 1e-8),
-                        ) if valid_structure else None
-                        pending_break_retest = track.get("pending_break_retest")
-                        if pending_break_retest and pending_break_retest.get("bias") != summary["bias"]:
-                            count_diagnostic(symbol, "continuation_bias_invalidated")
-                            track["pending_break_retest"] = None
-
-                        if key != track["structure_key"]:
-                            track["structure_key"] = key
-                            track["pending_reaction"] = None
-                            track["setup_sent_key"] = None
-
-                        if closed_bar is None or int(closed_bar["epoch"]) <= int(track["last_closed_epoch"]):
-                            continue
-                        count_diagnostic(symbol, "closed_bars")
-                        track["last_closed_epoch"] = int(closed_bar["epoch"])
-                        if skipped_gap:
-                            count_diagnostic(symbol, "gap_skipped")
-                            if track.get("pending_break_retest"):
-                                count_diagnostic(symbol, "continuation_gap_reset")
-                            track["pending_reaction"] = None
-                            track["pending_break_retest"] = None
-                            continue
-                        if not valid_structure or key is None:
-                            count_diagnostic(symbol, "no_directional_structure")
-                            track["pending_reaction"] = None
-                            track["pending_break_retest"] = None
-                            continue
-                        if track["setup_sent_key"] == key:
-                            count_diagnostic(symbol, "same_structure_suppressed")
-                            track["pending_reaction"] = None
-                            track["pending_break_retest"] = None
-                            continue
-                        count_diagnostic(symbol, "directional_structure")
-
-                        bias = summary["bias"]
-                        major_high, major_low = float(summary["major_high"]), float(summary["major_low"])
-                        atr = float(summary["atr"])
-                        closed_candles = candles[:-1]
-                        pending_break_retest = track.get("pending_break_retest")
-                        continuation_consumed_bar = False
-
-                        if pending_break_retest:
-                            pending_break_retest["bars_waited"] += 1
-                            level = float(pending_break_retest["level"])
-                            anchor = float(pending_break_retest["anchor"])
-                            phase = str(pending_break_retest["phase"])
-                            bar_open = float(closed_bar["open"])
-                            bar_close = float(closed_bar["close"])
-                            bar_high = float(closed_bar["high"])
-                            bar_low = float(closed_bar["low"])
-                            tolerance = atr * 0.15
-                            buyer = bias == "buyer"
-                            anchor_broken = bar_close <= anchor if buyer else bar_close >= anchor
-                            if anchor_broken:
-                                count_diagnostic(symbol, "continuation_anchor_invalidated")
-                                track["pending_break_retest"] = None
-                                continuation_consumed_bar = True
-                            elif phase == "wait_retest":
-                                failed_break = bar_close < level - tolerance if buyer else bar_close > level + tolerance
-                                retest_touched = (
-                                    bar_low <= level + tolerance and bar_high >= level - tolerance
-                                )
-                                wrong_side = (
-                                    bar_close < level if buyer else bar_close > level
-                                )
-                                if failed_break or (retest_touched and wrong_side):
-                                    count_diagnostic(symbol, "continuation_retest_failed")
-                                    track["pending_break_retest"] = None
-                                    continuation_consumed_bar = True
-                                elif (bar_close > level + atr if buyer else bar_close < level - atr):
-                                    count_diagnostic(symbol, "continuation_retest_missed")
-                                    track["pending_break_retest"] = None
-                                    continuation_consumed_bar = True
-                                elif retest_touched and (bar_close > bar_open if buyer else bar_close < bar_open):
-                                    pending_break_retest.update({
-                                        "phase": "confirm_follow_through",
-                                        "retest_low": bar_low, "retest_high": bar_high,
-                                        "trigger_high": bar_high, "trigger_low": bar_low,
-                                        "bars_waited": 0,
-                                    })
-                                    count_diagnostic(symbol, "continuation_retest_held")
-                                elif pending_break_retest["bars_waited"] >= 8:
-                                    count_diagnostic(symbol, "continuation_retest_expired")
-                                    track["pending_break_retest"] = None
-                                    continuation_consumed_bar = True
-                                else:
-                                    count_diagnostic(symbol, "continuation_waiting_for_retest")
-                            else:
-                                failed_retest = bar_close < level - tolerance if buyer else bar_close > level + tolerance
-                                retest_touched = (
-                                    bar_low <= level + tolerance and bar_high >= level - tolerance
-                                )
-                                retest_held = (
-                                    bar_close >= level and bar_close > bar_open
-                                    if buyer else bar_close <= level and bar_close < bar_open
-                                )
-                                if failed_retest or (retest_touched and not retest_held):
-                                    count_diagnostic(symbol, "continuation_retest_failed")
-                                    track["pending_break_retest"] = None
-                                    continuation_consumed_bar = True
-                                elif retest_touched:
-                                    pending_break_retest["retest_low"] = min(
-                                        float(pending_break_retest["retest_low"]), bar_low
-                                    )
-                                    pending_break_retest["retest_high"] = max(
-                                        float(pending_break_retest["retest_high"]), bar_high
-                                    )
-                                    pending_break_retest["trigger_high"] = bar_high
-                                    pending_break_retest["trigger_low"] = bar_low
-                                    pending_break_retest["bars_waited"] = 0
-                                    count_diagnostic(symbol, "continuation_retest_held")
-                                else:
-                                    followed_through = (
-                                        bar_close > float(pending_break_retest["trigger_high"]) and bar_close > bar_open
-                                        if buyer else
-                                        bar_close < float(pending_break_retest["trigger_low"]) and bar_close < bar_open
-                                    )
-                                    if followed_through:
-                                        count_diagnostic(symbol, "continuation_follow_through_confirmed")
-                                        setup = make_continuation_setup(
-                                            bias, level, float(pending_break_retest["retest_low"]),
-                                            float(pending_break_retest["retest_high"]), atr,
-                                            bar_close, timeframe,
-                                            diagnostics=diagnostics.setdefault(symbol, {}),
-                                        )
-                                        track["pending_break_retest"] = None
-                                        track["pending_reaction"] = None
-                                        continuation_consumed_bar = True
-                                        if setup:
-                                            count_diagnostic(symbol, "continuation_setup_queued")
-                                            queue_signal(instrument, key, setup, price)
-                                            track["setup_sent_key"] = key
-                                        else:
-                                            count_diagnostic(symbol, "continuation_setup_rejected")
-                                        continue
-                                    elif pending_break_retest["bars_waited"] >= 3:
-                                        count_diagnostic(symbol, "continuation_follow_through_expired")
-                                        track["pending_break_retest"] = None
-                                        continuation_consumed_bar = True
-                                    else:
-                                        count_diagnostic(symbol, "continuation_waiting_for_follow_through")
-
-                        if not pending_break_retest and not continuation_consumed_bar and len(closed_candles) >= 2:
-                            previous_close = float(closed_candles[-2]["close"])
-                            bar_open = float(closed_bar["open"])
-                            bar_close = float(closed_bar["close"])
-                            bar_high = float(closed_bar["high"])
-                            bar_low = float(closed_bar["low"])
-                            bar_span = max(bar_high - bar_low, 1e-12)
-                            close_position = (bar_close - bar_low) / bar_span
-                            if bias == "buyer":
-                                breakout_level = major_high
-                                breakout_confirmed = (
-                                    previous_close <= breakout_level + atr * 0.05
-                                    and bar_close > breakout_level + atr * 0.05
-                                    and bar_close - bar_open >= atr * 0.20
-                                    and close_position >= 0.65
-                                )
-                                breakout_anchor = major_low
-                            else:
-                                breakout_level = major_low
-                                breakout_confirmed = (
-                                    previous_close >= breakout_level - atr * 0.05
-                                    and bar_close < breakout_level - atr * 0.05
-                                    and bar_open - bar_close >= atr * 0.20
-                                    and close_position <= 0.35
-                                )
-                                breakout_anchor = major_high
-                            if breakout_confirmed:
-                                track["pending_break_retest"] = {
-                                    "bias": bias, "level": breakout_level, "anchor": breakout_anchor,
-                                    "phase": "wait_retest", "bars_waited": 0,
-                                    "break_epoch": int(closed_bar["epoch"]),
-                                }
-                                count_diagnostic(symbol, "continuation_displacement_break_seen")
-
-                        base_low, base_high = (
-                            (major_low, float(summary["lower_zone"])) if bias == "buyer"
-                            else (float(summary["upper_zone"]), major_high)
-                        )
-                        if base_low >= base_high:
-                            count_diagnostic(symbol, "invalid_poi_geometry")
+                        if not pois:
+                            count_diagnostic(symbol, "no_m30_poi")
                             track["pending_reaction"] = None
                             continue
-                        closed_candles = candles[:-1]
-                        patterns = candle_patterns(closed_candles, bias)
-                        order_block = find_order_block(closed_candles, bias, atr, base_low, base_high)
-                        # Keep the full confirmed swing POI. The OB remains an independent confluence
-                        # signal; narrowing the whole swing zone to one candle blocked valid zone retests.
-                        poi_low, poi_high = base_low, base_high
-                        if order_block:
-                            count_diagnostic(symbol, "poi_order_block_confluence")
-                        pool_pivots = summary["low_pivots"] if bias == "buyer" else summary["high_pivots"]
-                        pool_reference = major_low if bias == "buyer" else major_high
-                        pool_count = liquidity_pool_count(pool_pivots, pool_reference, max(atr * 0.15, float(instrument.get("pip_size") or 1e-8) * 2))
-                        swept = (
-                            float(closed_bar["low"]) < major_low and float(closed_bar["close"]) > major_low
-                            if bias == "buyer" else
-                            float(closed_bar["high"]) > major_high and float(closed_bar["close"]) < major_high
-                        )
-                        structural_poi_touch = float(closed_bar["low"]) <= base_high and float(closed_bar["high"]) >= base_low
-                        bar_overlaps_poi = float(closed_bar["low"]) <= poi_high and float(closed_bar["high"]) >= poi_low
-                        if structural_poi_touch:
-                            count_diagnostic(symbol, "structural_poi_touch")
-                        pending = track["pending_reaction"]
-                        if pending and pending["structure_key"] == key:
-                            pending["bars_waited"] += 1
-                            if (bias == "buyer" and float(closed_bar["close"]) <= major_low) or (bias == "seller" and float(closed_bar["close"]) >= major_high):
-                                count_diagnostic(symbol, "reaction_invalidated")
-                                track["pending_reaction"] = None
-                                continue
-                            if bar_overlaps_poi:
-                                count_diagnostic(symbol, "reaction_poi_retouch")
-                                pending["patterns"] = sorted(set(pending["patterns"] + patterns))
-                                pending["swept"] = pending["swept"] or swept
-                                pending["has_order_block"] = pending["has_order_block"] or bool(order_block)
-                                pending["pool_count"] = max(pending["pool_count"], pool_count)
-                                if patterns or swept:
-                                    pending["trigger_high"] = float(closed_bar["high"])
-                                    pending["trigger_low"] = float(closed_bar["low"])
-                            broken_trigger = (
-                                float(closed_bar["close"]) > float(pending["trigger_high"]) and float(closed_bar["close"]) > float(closed_bar["open"])
-                                if bias == "buyer" else
-                                float(closed_bar["close"]) < float(pending["trigger_low"]) and float(closed_bar["close"]) < float(closed_bar["open"])
+
+                        bar = closed_m5
+                        current_bar = closed_m5[-1]
+                        recent_bars = closed_m5[-3:]
+                        patterns_by_bias = {
+                            side: candle_patterns(recent_bars, side) for side in ("buyer", "seller")
+                        }
+                        candidates_now = []
+                        for poi in pois:
+                            side = str(poi["bias"])
+                            touched = any(
+                                float(item["low"]) <= float(poi["high"])
+                                and float(item["high"]) >= float(poi["low"])
+                                for item in recent_bars
                             )
-                            if broken_trigger:
-                                count_diagnostic(symbol, "reaction_break_confirmed")
-                                reaction_level = float(pending["trigger_high"] if bias == "buyer" else pending["trigger_low"])
-                                setup = make_trade_setup(
-                                    bias, major_high, major_low, float(pending["poi_low"]), float(pending["poi_high"]),
-                                    atr, float(closed_bar["close"]), timeframe, pending["patterns"], pending["swept"],
-                                    pending["has_order_block"], pending["pool_count"], reaction_level,
-                                    diagnostics=diagnostics.setdefault(symbol, {}),
+                            if touched and patterns_by_bias[side]:
+                                candidates_now.append(poi)
+                        # Reversal at a POI is eligible in range markets too; the M30 bias remains visible
+                        # context, while the M5 close decides the entry direction.
+                        swept_buyer = float(current_bar["low"]) < major_low and float(current_bar["close"]) > major_low
+                        swept_seller = float(current_bar["high"]) > major_high and float(current_bar["close"]) < major_high
+                        pending = track["pending_reaction"]
+                        if pending:
+                            pending["bars_waited"] += 1
+                            side = pending["bias"]
+                            invalidated = (
+                                float(current_bar["close"]) < pending["poi_low"] - atr * 0.10
+                                if side == "buyer" else
+                                float(current_bar["close"]) > pending["poi_high"] + atr * 0.10
+                            )
+                            if invalidated or pending["structure_key"] != range_key:
+                                count_diagnostic(symbol, "pending_reaction_invalidated")
+                                track["pending_reaction"] = None
+                                pending = None
+                            else:
+                                if any(float(item["low"]) <= pending["poi_high"] and float(item["high"]) >= pending["poi_low"] for item in recent_bars):
+                                    pending["patterns"] = sorted(set(pending["patterns"] + patterns_by_bias[side]))
+                                    pending["swept"] = pending["swept"] or (swept_buyer if side == "buyer" else swept_seller)
+                                    if pending["patterns"] or pending["swept"]:
+                                        pending["trigger_high"] = float(current_bar["high"])
+                                        pending["trigger_low"] = float(current_bar["low"])
+                                confirmed = (
+                                    float(current_bar["close"]) > float(pending["trigger_high"])
+                                    and float(current_bar["close"]) > float(current_bar["open"])
+                                    if side == "buyer" else
+                                    float(current_bar["close"]) < float(pending["trigger_low"])
+                                    and float(current_bar["close"]) < float(current_bar["open"])
                                 )
-                                track["pending_reaction"] = None
-                                if setup:
-                                    count_diagnostic(symbol, "setup_queued")
-                                    queue_signal(instrument, key, setup, price)
-                                    track["setup_sent_key"] = key
-                            elif pending["bars_waited"] >= 3:
-                                count_diagnostic(symbol, "reaction_expired")
-                                track["pending_reaction"] = None
-                            else:
-                                count_diagnostic(symbol, "reaction_waiting_for_break")
-                        elif bar_overlaps_poi:
-                            if (bias == "buyer" and float(closed_bar["close"]) > major_low) or (bias == "seller" and float(closed_bar["close"]) < major_high):
-                                count_diagnostic(symbol, "poi_reaction_started")
-                                track["pending_reaction"] = {
-                                    "structure_key": key, "poi_low": poi_low, "poi_high": poi_high,
-                                    "trigger_high": float(closed_bar["high"]), "trigger_low": float(closed_bar["low"]),
-                                    "bars_waited": 0, "patterns": patterns, "swept": swept,
-                                    "has_order_block": bool(order_block), "pool_count": pool_count,
-                                }
-                            else:
-                                count_diagnostic(symbol, "poi_touch_rejected_by_structure_close")
-                        else:
-                            count_diagnostic(symbol, "no_poi_touch")
+                                if confirmed:
+                                    reaction_level = float(pending["trigger_high"] if side == "buyer" else pending["trigger_low"])
+                                    setup = make_trade_setup(
+                                        side, major_high, major_low, float(pending["poi_low"]),
+                                        float(pending["poi_high"]), atr, float(current_bar["close"]),
+                                        EXECUTION_TIMEFRAME_SECONDS, pending["patterns"], pending["swept"],
+                                        str(pending["source"]), reaction_level,
+                                        diagnostics=diagnostics.setdefault(symbol, {}),
+                                    )
+                                    slot = f"{range_key}:{side}:{pending['source']}:{int(current_bar['epoch']) // 3600}"
+                                    track["pending_reaction"] = None
+                                    if setup and slot not in track["sent_slots"]:
+                                        if queue_signal(instrument, slot, setup, price):
+                                            track["sent_slots"].add(slot)
+                                            count_diagnostic(symbol, "setup_queued")
+                                        else:
+                                            count_diagnostic(symbol, "setup_rejected_as_stale")
+                                    elif slot in track["sent_slots"]:
+                                        count_diagnostic(symbol, "hourly_poi_deduplicated")
+                                    continue
+                                if pending["bars_waited"] >= 3:
+                                    count_diagnostic(symbol, "m5_reaction_expired")
+                                    track["pending_reaction"] = None
+                                    pending = None
+                                else:
+                                    count_diagnostic(symbol, "awaiting_later_m5_close")
+                                    continue
+
+                        if not candidates_now:
+                            count_diagnostic(symbol, "no_confirmed_m5_reversal_at_poi")
+                            continue
+                        current_open, current_close = float(current_bar["open"]), float(current_bar["close"])
+                        candidates_now.sort(key=lambda poi: (-int(poi.get("quality", 0)), abs((float(poi["low"]) + float(poi["high"])) / 2 - current_close)))
+                        poi = candidates_now[0]
+                        side = str(poi["bias"])
+                        favorable_close = current_close > current_open if side == "buyer" else current_close < current_open
+                        swept = swept_buyer if side == "buyer" else swept_seller
+                        if not favorable_close and not swept:
+                            count_diagnostic(symbol, "poi_pattern_without_directional_close")
+                            continue
+                        track["pending_reaction"] = {
+                            "structure_key": range_key, "bias": side, "source": str(poi["source"]),
+                            "poi_low": float(poi["low"]), "poi_high": float(poi["high"]),
+                            "trigger_high": float(current_bar["high"]), "trigger_low": float(current_bar["low"]),
+                            "bars_waited": 0, "patterns": patterns_by_bias[side], "swept": swept,
+                        }
+                        count_diagnostic(symbol, "m30_poi_m5_reaction_started")
                 finally:
                     keepalive_task.cancel()
                     diagnostics_task.cancel()
@@ -1252,6 +1204,7 @@ async def emit_signal(api: Api, instrument: dict, key: str, setup: dict[str, Any
         "target_2": f"{setup['target_2']:.10f}", "risk_reward": f"{setup['risk_reward']:.4f}",
         "confluence_score": setup["confluence_score"], "evidence_groups": setup["evidence_groups"],
         "timeframe_seconds": setup["timeframe_seconds"],
+        "entry_tolerance": f"{setup['entry_tolerance']:.10f}",
         "setup_context": setup["setup_context"], "message": setup["message"],
     })
     if result.get("skipped"):
@@ -1289,13 +1242,8 @@ async def monitor_loop(run_seconds: int = 85800) -> None:
                     manifest = await api.request("worker_manifest")
                     configured = {int(item["id"]): item for item in manifest.get("instruments", [])}
                     stream_items = list(configured.values())
-                    widened_symbols = []
                     for item in stream_items:
-                        configured_multiplier = float(item.get("zone_atr_multiplier") or DEFAULT_ZONE_ATR_MULTIPLIER)
-                        effective_multiplier = effective_zone_atr_multiplier(item.get("zone_atr_multiplier"))
-                        if effective_multiplier > configured_multiplier:
-                            widened_symbols.append(str(item["symbol"]))
-                        item["zone_atr_multiplier"] = effective_multiplier
+                        item["zone_atr_multiplier"] = effective_zone_atr_multiplier(item.get("zone_atr_multiplier"))
                     new_signature = json.dumps(stream_items, sort_keys=True, separators=(",", ":"))
                     if new_signature != stream_signature:
                         if stream_task:
@@ -1303,17 +1251,8 @@ async def monitor_loop(run_seconds: int = 85800) -> None:
                             await asyncio.gather(stream_task, return_exceptions=True)
                             stream_task = None
                         stream_signature = new_signature
-                        LOG.info(
-                            "POI calibration active: minimum=%.2f ATR; widened %d/%d enabled markets%s",
-                            CALIBRATED_ZONE_ATR_FLOOR,
-                            len(widened_symbols),
-                            len(stream_items),
-                            f" ({', '.join(widened_symbols)})" if widened_symbols else "",
-                        )
-                        LOG.info(
-                            "Closed-candle setup routes active: structural POI reaction and "
-                            "displacement break/retest continuation"
-                        )
+                        LOG.info("M30 major-high/low structure + M5 closed-candle execution active for %d markets", len(stream_items))
+                        LOG.info("POI sources: M30 extremes, displacement-backed order blocks, and unfilled fair value gaps; signals are entry-band and freshness gated")
                         if stream_items:
                             stream_task = asyncio.create_task(
                                 market_stream(session, api, stream_items, states, open_trades_by_symbol),
