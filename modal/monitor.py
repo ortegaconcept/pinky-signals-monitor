@@ -8,7 +8,7 @@ import math
 import os
 import secrets
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -23,19 +23,9 @@ API_RETRYABLE_STATUS = frozenset({408, 425, 429, 500, 502, 503, 504})
 API_MAX_ATTEMPTS = 3
 LOG = logging.getLogger("pinky_signals_monitor")
 
-DEFAULT_ZONE_ATR_MULTIPLIER = 0.25
-STRUCTURE_TIMEFRAME_SECONDS = 1800
 EXECUTION_TIMEFRAME_SECONDS = 300
-STRUCTURE_LOOKBACK_CANDLES = 48
-MIN_TARGET_SPACING_R = 0.10
-MAX_CHASE_DISTANCE_ATR = 0.75
-MIN_SETUP_CONFLUENCE_SCORE = 6
-MIN_SETUP_EVIDENCE_GROUPS = 1
-
-
-def effective_zone_atr_multiplier(configured: Any) -> float:
-    """Use configured POI width while preserving the working 0.25 ATR default."""
-    return float(configured or DEFAULT_ZONE_ATR_MULTIPLIER)
+PREVIOUS_DAY_MIN_CANDLES = 260
+LAGOS_TZ = timezone(timedelta(hours=1), "WAT")
 
 
 def api_base() -> str:
@@ -126,102 +116,6 @@ class Api:
         raise RuntimeError(f"Signals API {action} failed without a response")
 
 
-def analyze(candles: list[dict[str, float]], price: float, strength: int, zone_multiplier: float) -> dict[str, Any]:
-    """Summarize closed-candle swing structure and ATR-sized points of interest."""
-    bars = candles[-1000:]
-    if len(bars) < max(2 * strength + 8, 20):
-        return {"bias": "neutral", "reason": "Waiting for enough closed candles to confirm swing structure.", "major_high": None, "major_low": None, "upper_zone": None, "lower_zone": None, "atr": None, "near": None, "high_pivots": [], "low_pivots": []}
-
-    closed = bars[:-1]  # exclude the still-forming candle from pivot confirmation
-    highs: list[tuple[int, float]] = []
-    lows: list[tuple[int, float]] = []
-    for index in range(strength, len(closed) - strength):
-        high = float(closed[index]["high"])
-        low = float(closed[index]["low"])
-        left = closed[index - strength:index]
-        right = closed[index + 1:index + strength + 1]
-        if all(high > float(bar["high"]) for bar in left + right):
-            highs.append((index, high))
-        if all(low < float(bar["low"]) for bar in left + right):
-            lows.append((index, low))
-
-    true_ranges: list[float] = []
-    for index in range(max(1, len(closed) - 14), len(closed)):
-        bar, previous = closed[index], closed[index - 1]
-        true_ranges.append(max(
-            float(bar["high"]) - float(bar["low"]),
-            abs(float(bar["high"]) - float(previous["close"])),
-            abs(float(bar["low"]) - float(previous["close"])),
-        ))
-    atr = sum(true_ranges) / len(true_ranges) if true_ranges else None
-    major_high = highs[-1][1] if highs else None
-    major_low = lows[-1][1] if lows else None
-
-    bias, reason = "neutral", "Recent confirmed swings are mixed."
-    if len(highs) >= 2 and len(lows) >= 2:
-        high_up = highs[-1][1] > highs[-2][1]
-        low_up = lows[-1][1] > lows[-2][1]
-        high_down = highs[-1][1] < highs[-2][1]
-        low_down = lows[-1][1] < lows[-2][1]
-        if high_up and low_up:
-            bias, reason = "buyer", "Confirmed swing highs and swing lows are rising."
-        elif high_down and low_down:
-            bias, reason = "seller", "Confirmed swing highs and swing lows are falling."
-
-    upper_zone = lower_zone = None
-    near = None
-    if atr is not None and atr > 0:
-        radius = atr * zone_multiplier
-        if major_high is not None:
-            upper_zone = major_high - radius
-        if major_low is not None:
-            lower_zone = major_low + radius
-        candidates = []
-        if major_high is not None and abs(price - major_high) <= radius:
-            candidates.append((abs(price - major_high), "near_major_high", major_high, upper_zone))
-        if major_low is not None and abs(price - major_low) <= radius:
-            candidates.append((abs(price - major_low), "near_major_low", major_low, lower_zone))
-        if candidates:
-            _, near, _, _ = min(candidates)
-
-    return {
-        "bias": bias, "reason": reason, "major_high": major_high, "major_low": major_low,
-        "upper_zone": upper_zone, "lower_zone": lower_zone, "atr": atr, "near": near,
-        "high_pivots": [value for _, value in highs[-30:]],
-        "low_pivots": [value for _, value in lows[-30:]],
-    }
-
-
-def analyze_major_structure(
-    candles: list[dict[str, float]], price: float, strength: int, zone_multiplier: float,
-) -> dict[str, Any]:
-    """Return trailing 24-hour M30 extremes and confirmed swing context."""
-    bars = candles[-(STRUCTURE_LOOKBACK_CANDLES + 1):]
-    summary = analyze(bars, price, max(2, strength), zone_multiplier)
-    closed = bars[:-1]
-    if len(closed) < STRUCTURE_LOOKBACK_CANDLES:
-        return summary
-    recent = closed[-STRUCTURE_LOOKBACK_CANDLES:]
-    major_high = max(float(bar["high"]) for bar in recent)
-    major_low = min(float(bar["low"]) for bar in recent)
-    atr = summary.get("atr")
-    if atr is None or float(atr) <= 0 or major_low >= major_high:
-        return summary
-    radius = max(float(atr) * zone_multiplier, float(atr) * 0.05)
-    near_candidates = []
-    if abs(price - major_high) <= radius:
-        near_candidates.append((abs(price - major_high), "near_major_high"))
-    if abs(price - major_low) <= radius:
-        near_candidates.append((abs(price - major_low), "near_major_low"))
-    summary.update({
-        "major_high": major_high, "major_low": major_low,
-        "upper_zone": major_high - radius, "lower_zone": major_low + radius,
-        "near": min(near_candidates)[1] if near_candidates else None,
-        "structure_timeframe_seconds": STRUCTURE_TIMEFRAME_SECONDS,
-        "structure_lookback_candles": len(recent),
-    })
-    return summary
-
 def candle_patterns(bars: list[dict[str, float]], bias: str) -> list[str]:
     """Recognize common reversal/continuation patterns from completed OHLC bars."""
     if not bars:
@@ -282,235 +176,180 @@ def candle_patterns(bars: list[dict[str, float]], bias: str) -> list[str]:
     return names
 
 
-def find_order_block(
-    bars: list[dict[str, float]], bias: str, atr: float, poi_low: float, poi_high: float,
-) -> dict[str, float] | None:
-    """Find a displacement-backed opposing candle overlapping the structural POI."""
-    if atr <= 0 or len(bars) < 4:
-        return None
-    start = max(0, len(bars) - 30)
-    for index in range(len(bars) - 2, start - 1, -1):
-        candle = bars[index]
-        op, close = float(candle["open"]), float(candle["close"])
-        if bias == "buyer":
-            if close >= op:
-                continue
-            block_low, block_high = float(candle["low"]), op
-        else:
-            if close <= op:
-                continue
-            block_low, block_high = op, float(candle["high"])
-        if block_high < poi_low - atr * 0.15 or block_low > poi_high + atr * 0.15:
-            continue
-        follow_through = bars[index + 1:min(index + 4, len(bars))]
-        if bias == "buyer":
-            displaced = any(float(item["close"]) >= float(candle["high"]) + atr * 0.5 for item in follow_through)
-        else:
-            displaced = any(float(item["close"]) <= float(candle["low"]) - atr * 0.5 for item in follow_through)
-        if displaced:
-            return {"low": block_low, "high": block_high}
-    return None
-
-
-def find_m30_pois(
-    candles: list[dict[str, float]], major: dict[str, Any], zone_multiplier: float,
-) -> list[dict[str, Any]]:
-    """Collect 24-hour M30 extreme, displacement-backed order-block, and active FVG zones."""
-    closed = candles[:-1]
-    atr = float(major.get("atr") or 0)
-    major_high, major_low = major.get("major_high"), major.get("major_low")
-    if atr <= 0 or major_high is None or major_low is None:
-        return []
-    radius = max(atr * zone_multiplier, atr * 0.05)
-    pois: list[dict[str, Any]] = [
-        {"bias": "buyer", "low": float(major_low), "high": float(major_low) + radius,
-         "source": "M30 major low", "quality": 3},
-        {"bias": "seller", "low": float(major_high) - radius, "high": float(major_high),
-         "source": "M30 major high", "quality": 3},
-    ]
-    recent = closed[-STRUCTURE_LOOKBACK_CANDLES:]
-    if len(recent) < 4:
-        return pois
-    # Recent displacement-backed order blocks; discard blocks invalidated by a later close.
-    for index in range(len(recent) - 2, max(-1, len(recent) - 25), -1):
-        bar = recent[index]
-        op, close = float(bar["open"]), float(bar["close"])
-        following = recent[index + 1:min(index + 4, len(recent))]
-        if close < op:
-            low, high = float(bar["low"]), op
-            displaced = any(float(item["close"]) >= float(bar["high"]) + atr * 0.20 for item in following)
-            invalidated = any(float(item["close"]) < low for item in recent[index + 1:])
-            bias, source = "buyer", "M30 bullish order block"
-        elif close > op:
-            low, high = op, float(bar["high"])
-            displaced = any(float(item["close"]) <= float(bar["low"]) - atr * 0.20 for item in following)
-            invalidated = any(float(item["close"]) > high for item in recent[index + 1:])
-            bias, source = "seller", "M30 bearish order block"
-        else:
-            continue
-        if displaced and not invalidated and low < high:
-            pois.append({"bias": bias, "low": low, "high": high, "source": source, "quality": 2})
-            if sum(1 for poi in pois if poi["source"] == source) >= 3:
-                break
-    # Three-candle gaps remain candidates unless a later M30 close filled through them.
-    for index in range(max(0, len(recent) - 24), len(recent) - 2):
-        first, third = recent[index], recent[index + 2]
-        if float(third["low"]) > float(first["high"]):
-            low, high, bias = float(first["high"]), float(third["low"]), "buyer"
-            invalidated = any(float(item["close"]) < low for item in recent[index + 3:])
-            source = "M30 bullish fair value gap"
-        elif float(third["high"]) < float(first["low"]):
-            low, high, bias = float(third["high"]), float(first["low"]), "seller"
-            invalidated = any(float(item["close"]) > high for item in recent[index + 3:])
-            source = "M30 bearish fair value gap"
-        else:
-            continue
-        if not invalidated and low < high:
-            pois.append({"bias": bias, "low": low, "high": high, "source": source, "quality": 1})
-    return pois
-
-def liquidity_pool_count(pivots: list[float], reference: float, tolerance: float) -> int:
-    """Count confirmed fractal levels clustered near a possible equal-high/low pool."""
-    if not pivots or tolerance <= 0:
-        return 0
-    return sum(1 for value in pivots[-20:] if abs(float(value) - reference) <= tolerance)
-
-
-def structure_key(bias: str, major_high: float, major_low: float, pip_size: float) -> str:
-    step = max(abs(float(pip_size or 0)), 1e-8)
-    return f"{bias}:{round(major_low / step)}:{round(major_high / step)}"
-
-
-def make_trade_setup(
-    bias: str, major_high: float, major_low: float, poi_low: float, poi_high: float,
-    atr: float, reaction_close: float, timeframe: int, patterns: list[str], swept: bool,
-    poi_source: str, reaction_level: float,
-    diagnostics: dict[str, int] | None = None,
-) -> dict[str, Any] | None:
-    """Build M5 execution levels after a closed-candle reaction at an M30 point of interest."""
-    def reject(reason: str) -> None:
-        if diagnostics is not None:
-            diagnostics[reason] = diagnostics.get(reason, 0) + 1
-        return None
-
-    if atr <= 0 or poi_low >= poi_high or not (patterns or swept):
-        return reject("invalid_or_unconfirmed_poi")
-    buffer = atr * 0.20
-    if bias == "buyer":
-        stop = poi_low - buffer
-        risk = poi_high - stop
-        if risk <= 0:
-            return reject("nonpositive_risk")
-        target_1 = poi_high + risk
-        target_2 = min(major_high, poi_high + 2.0 * risk)
-        if target_2 < target_1 + MIN_TARGET_SPACING_R * risk:
-            return reject("insufficient_target_spacing")
-        if reaction_close > poi_high + MAX_CHASE_DISTANCE_ATR * atr:
-            return reject("chased_price")
-        reward_risk = (target_2 - poi_high) / risk
-        zone_level = poi_low
-    else:
-        stop = poi_high + buffer
-        risk = stop - poi_low
-        if risk <= 0:
-            return reject("nonpositive_risk")
-        target_1 = poi_low - risk
-        target_2 = max(major_low, poi_low - 2.0 * risk)
-        if target_2 > target_1 - MIN_TARGET_SPACING_R * risk:
-            return reject("insufficient_target_spacing")
-        if reaction_close < poi_low - MAX_CHASE_DISTANCE_ATR * atr:
-            return reject("chased_price")
-        reward_risk = (poi_low - target_2) / risk
-        zone_level = poi_high
-
-    score = 6  # M30 structure, qualified POI, and closed M5 break confirmation
-    if patterns:
-        score += 2
-    if swept:
-        score += 2
-    score = min(score, 10)
-    evidence_groups = 1 + int(bool(patterns)) + int(swept)
-    if score < MIN_SETUP_CONFLUENCE_SCORE or evidence_groups < MIN_SETUP_EVIDENCE_GROUPS:
-        return reject("insufficient_confluence")
-    evidence = [poi_source]
-    if patterns:
-        evidence.append(", ".join(patterns[:3]))
-    if swept:
-        evidence.append("liquidity sweep and reclaim")
-    context = (
-        f"{bias.title()} setup at {poi_source}; M30 structure with M5 reaction confirmed by a later closed candle "
-        f"beyond {price_text(reaction_level)}. Confluence: {', '.join(evidence)}. "
-        "Order blocks and fair value gaps are inferred from OHLC candles, not live order-book data."
+def previous_day_range(candles: list[dict[str, float]], epoch: int) -> dict[str, Any] | None:
+    """Build the previous complete Lagos calendar-day range from closed M5 OHLC candles."""
+    local_now = datetime.fromtimestamp(epoch, timezone.utc).astimezone(LAGOS_TZ)
+    day = local_now.date() - timedelta(days=1)
+    start = datetime(day.year, day.month, day.day, tzinfo=LAGOS_TZ).timestamp()
+    end = start + 86400
+    bars = sorted(
+        (bar for bar in candles if start <= int(bar["epoch"]) and int(bar["epoch"]) + EXECUTION_TIMEFRAME_SECONDS <= end),
+        key=lambda bar: int(bar["epoch"]),
     )
-    message = (
-        f"{bias.title()} setup confirmed: M30 structure, M5 execution. "
-        f"Entry area on a retest {price_text(poi_low)}–{price_text(poi_high)}; invalidation {price_text(stop)}; "
-        f"targets {price_text(target_1)} and {price_text(target_2)}; confluence {score}/10. "
-        "Do not chase outside the entry area; verify the levels and risk before acting."
-    )
+    if len(bars) < PREVIOUS_DAY_MIN_CANDLES:
+        return None
+    first_epoch, last_epoch = int(bars[0]["epoch"]), int(bars[-1]["epoch"])
+    if last_epoch - first_epoch < 23 * 3600:
+        return None
+    open_price = float(bars[0]["open"])
+    close_price = float(bars[-1]["close"])
+    high = max(float(bar["high"]) for bar in bars)
+    low = min(float(bar["low"]) for bar in bars)
+    if not all(math.isfinite(value) for value in (open_price, close_price, high, low)) or high <= low:
+        return None
+    midpoint = (high + low) / 2
     return {
-        "bias": bias, "price": reaction_close, "zone_price": zone_level,
-        "entry_low": poi_low, "entry_high": poi_high, "stop_loss": stop,
-        "target_1": target_1, "target_2": target_2, "risk_reward": reward_risk,
-        "confluence_score": score, "evidence_groups": evidence_groups,
-        "timeframe_seconds": timeframe, "entry_tolerance": atr * 0.20,
-        "setup_context": context[:500], "message": message[:500],
+        "date": day.isoformat(), "open": open_price, "close": close_price,
+        "high": high, "low": low, "midpoint": midpoint,
+        "candle_count": len(bars), "coverage_seconds": last_epoch - first_epoch,
     }
 
-def make_continuation_setup(
-    bias: str, broken_level: float, retest_low: float, retest_high: float,
-    atr: float, confirmation_close: float, timeframe: int,
-    diagnostics: dict[str, int] | None = None,
+
+def m5_atr(candles: list[dict[str, float]], length: int = 14) -> float:
+    """Average true range from recently completed five-minute bars."""
+    closed = candles[:-1]
+    if len(closed) < 2:
+        return 0.0
+    ranges = []
+    for index in range(max(1, len(closed) - length), len(closed)):
+        bar, previous = closed[index], closed[index - 1]
+        ranges.append(max(
+            float(bar["high"]) - float(bar["low"]),
+            abs(float(bar["high"]) - float(previous["close"])),
+            abs(float(bar["low"]) - float(previous["close"])),
+        ))
+    return sum(ranges) / len(ranges) if ranges else 0.0
+
+
+def range_key(reference: dict[str, Any], pip_size: float) -> str:
+    step = max(abs(float(pip_size or 0)), 1e-8)
+    return f"{reference['date']}:{round(float(reference['low']) / step)}:{round(float(reference['high']) / step)}"
+
+
+def make_previous_day_setup(
+    bias: str, setup_kind: str, reference: dict[str, Any], bars: list[dict[str, float]],
+    atr: float, timeframe: int = EXECUTION_TIMEFRAME_SECONDS,
 ) -> dict[str, Any] | None:
-    """Build a trend-continuation setup after a closed-candle break, held retest, and follow-through."""
-    def reject(reason: str) -> None:
-        if diagnostics is not None:
-            key = f"continuation_{reason}"
-            diagnostics[key] = diagnostics.get(key, 0) + 1
+    """Create a non-stale M5 setup from prior-day range rejection or breakout/retest."""
+    if atr <= 0 or len(bars) < 4 or bias not in {"buyer", "seller"}:
+        return None
+    current = bars[-1]
+    recent = bars[-3:]
+    open_price, close = float(current["open"]), float(current["close"])
+    high, low = float(current["high"]), float(current["low"])
+    day_high, day_low = float(reference["high"]), float(reference["low"])
+    midpoint = float(reference["midpoint"])
+    span = day_high - day_low
+    if span <= 0:
         return None
 
-    if atr <= 0 or retest_low >= retest_high:
-        return reject("invalid_geometry")
-
-    entry_low = broken_level - atr * 0.10
-    entry_high = broken_level + atr * 0.10
-    buffer = atr * 0.20
-    if bias == "buyer":
-        stop = min(retest_low, broken_level) - buffer
-        risk = entry_high - stop
-        if risk <= 0:
-            return reject("nonpositive_risk")
-        if confirmation_close > entry_high + MAX_CHASE_DISTANCE_ATR * atr:
-            return reject("chased_price")
-        target_1 = entry_high + risk
-        target_2 = entry_high + 1.5 * risk
+    patterns = candle_patterns(recent, bias)
+    if setup_kind == "range_rejection":
+        radius = max(atr * 0.22, span * 0.006)
+        if bias == "buyer":
+            in_lower_half = close <= midpoint
+            touched = low <= day_low + radius
+            reclaimed = close >= day_low
+            directional = close > open_price
+            entry_low, entry_high = day_low, day_low + atr * 0.20
+            stop = min(day_low, min(float(bar["low"]) for bar in recent)) - atr * 0.18
+            zone_level = day_low
+        else:
+            in_lower_half = close >= midpoint
+            touched = high >= day_high - radius
+            reclaimed = close <= day_high
+            directional = close < open_price
+            entry_low, entry_high = day_high - atr * 0.20, day_high
+            stop = max(day_high, max(float(bar["high"]) for bar in recent)) + atr * 0.18
+            zone_level = day_high
+        if not (in_lower_half and touched and reclaimed and directional and patterns):
+            return None
+        mode_text = "rejection at the previous-day low" if bias == "buyer" else "rejection at the previous-day high"
+    elif setup_kind == "failed_breakout_reversal":
+        buffer = atr * 0.05
+        if bias == "buyer":
+            in_lower_half = close <= midpoint
+            failed_break = low < day_low - buffer and close > day_low
+            directional = close > open_price
+            entry_low, entry_high = day_low, day_low + atr * 0.20
+            stop = min(low, min(float(bar["low"]) for bar in recent)) - atr * 0.18
+            zone_level = day_low
+        else:
+            in_lower_half = close >= midpoint
+            failed_break = high > day_high + buffer and close < day_high
+            directional = close < open_price
+            entry_low, entry_high = day_high - atr * 0.20, day_high
+            stop = max(high, max(float(bar["high"]) for bar in recent)) + atr * 0.18
+            zone_level = day_high
+        if not (in_lower_half and failed_break and directional and patterns):
+            return None
+        mode_text = "failed break and reclaim of the previous-day low" if bias == "buyer" else "failed break and rejection of the previous-day high"
+    elif setup_kind == "breakout_retest_continuation":
+        buffer = atr * 0.05
+        retest = low <= day_high + atr * 0.15 and close > day_high and close > open_price if bias == "buyer" else high >= day_low - atr * 0.15 and close < day_low and close < open_price
+        broken = any(
+            (float(bar["close"]) > day_high + buffer if bias == "buyer" else float(bar["close"]) < day_low - buffer)
+            for bar in bars[-4:-1]
+        )
+        if not (broken and retest):
+            return None
+        if bias == "buyer":
+            entry_low, entry_high = day_high - atr * 0.10, day_high + atr * 0.12
+            stop = min(low, day_high) - atr * 0.18
+            zone_level = day_high
+        else:
+            entry_low, entry_high = day_low - atr * 0.12, day_low + atr * 0.10
+            stop = max(high, day_low) + atr * 0.18
+            zone_level = day_low
+        mode_text = "breakout and held M5 retest of the previous-day high" if bias == "buyer" else "breakdown and held M5 retest of the previous-day low"
+        if not patterns:
+            patterns = ["closed M5 retest with directional follow-through"]
     else:
-        stop = max(retest_high, broken_level) + buffer
-        risk = stop - entry_low
-        if risk <= 0:
-            return reject("nonpositive_risk")
-        if confirmation_close < entry_low - MAX_CHASE_DISTANCE_ATR * atr:
-            return reject("chased_price")
-        target_1 = entry_low - risk
-        target_2 = entry_low - 1.5 * risk
+        return None
 
-    score = 8  # aligned structure, displacement break, held retest, and later close confirmation
+    entry_mid = (entry_low + entry_high) / 2
+    risk = entry_mid - stop if bias == "buyer" else stop - entry_mid
+    if risk <= 0:
+        return None
+    if bias == "buyer":
+        targets = [entry_mid + risk * multiple for multiple in (1.0, 1.5, 2.0)]
+        if not (stop < entry_low < entry_high < targets[0] < targets[1] < targets[2]):
+            return None
+    else:
+        targets = [entry_mid - risk * multiple for multiple in (1.0, 1.5, 2.0)]
+        if not (targets[2] < targets[1] < targets[0] < entry_low < entry_high < stop):
+            return None
+
+    live_close = close
+    entry_tolerance = atr * 0.30
+    if live_close < entry_low - entry_tolerance or live_close > entry_high + entry_tolerance:
+        return None
+    if setup_kind != "breakout_retest_continuation":
+        if bias == "buyer" and live_close > midpoint:
+            return None
+        if bias == "seller" and live_close < midpoint:
+            return None
+
+    score = min(10, 7 + int(len(patterns) > 1) + int(setup_kind != "range_rejection"))
+    pattern_text = ", ".join(patterns[:3])
     context = (
-        f"{bias.title()} continuation: confirmed structure; closed candle broke the swing level "
-        f"{price_text(broken_level)} with displacement; price held a retest, then a later closed candle "
-        "confirmed follow-through. Levels are derived from OHLC candles and do not guarantee an outcome."
+        f"Previous-day range ({reference['date']} Lagos): open {price_text(float(reference['open']))}, "
+        f"close {price_text(float(reference['close']))}, high {price_text(day_high)}, low {price_text(day_low)}, "
+        f"midpoint {price_text(midpoint)}. M5 {bias} setup: {mode_text}; confirmation: {pattern_text}. "
+        "The monitor tracks this signal from alert time independently of any user-entered execution price."
     )
     message = (
-        f"{bias.title()} continuation confirmed on the {max(1, timeframe // 60)}-minute chart. "
-        f"Entry area on a retest {price_text(entry_low)}–{price_text(entry_high)}; "
-        f"invalidation {price_text(stop)}; targets {price_text(target_1)} and {price_text(target_2)}; "
-        f"confluence {score}/10. Wait for the entry area; do not chase outside it."
+        f"{bias.title()} {setup_kind.replace('_', ' ')} confirmed on M5. Entry area {price_text(entry_low)}–{price_text(entry_high)}; "
+        f"stop {price_text(stop)}; TP1 {price_text(targets[0])}; TP2 {price_text(targets[1])}; TP3 {price_text(targets[2])}. "
+        f"Previous-day {('low' if bias == 'buyer' else 'high')} {price_text(zone_level)}; confluence {score}/10. "
+        "This is an informational setup, not a guarantee or an automatically placed trade."
     )
     return {
-        "bias": bias, "price": confirmation_close, "zone_price": broken_level,
+        "bias": bias, "setup_kind": setup_kind, "price": live_close, "zone_price": zone_level,
         "entry_low": entry_low, "entry_high": entry_high, "stop_loss": stop,
-        "target_1": target_1, "target_2": target_2, "risk_reward": 1.5,
-        "confluence_score": score, "evidence_groups": 2, "timeframe_seconds": timeframe,
+        "target_1": targets[0], "target_2": targets[1], "target_3": targets[2],
+        "risk_reward": 2.0, "confluence_score": score, "evidence_groups": 2,
+        "timeframe_seconds": timeframe, "entry_tolerance": entry_tolerance,
         "setup_context": context[:500], "message": message[:500],
     }
 
@@ -544,7 +383,7 @@ def mysql_datetime(epoch: int | float) -> str:
 
 
 def price_text(value: float | None) -> str:
-    return "—" if value is None else f"{value:,.8f}".rstrip("0").rstrip(".")
+    return "—" if value is None else f"{value:,.2f}"
 
 
 async def request_active_symbols(ws: aiohttp.ClientWebSocketResponse) -> set[str]:
@@ -632,6 +471,7 @@ LIFECYCLE_EVENT_TITLES = {
     "trade_executed": "Trade marked executed",
     "target_1_hit": "Target 1 hit",
     "target_2_hit": "Target 2 hit",
+    "target_3_hit": "Target 3 hit",
     "stop_hit": "Stop hit",
 }
 
@@ -704,7 +544,6 @@ async def flush_lifecycle_push_events(api: Api) -> None:
 async def record_trade_outcome(api: Api, trade: dict, event_type: str, price: float) -> tuple[bool, dict]:
     result = await api.request("worker_record_outcome", "POST", {
         "signal_id": int(trade["signal_id"]),
-        "user_id": int(trade["user_id"]),
         "event_type": event_type,
         "price": price,
     })
@@ -805,17 +644,13 @@ async def load_candle_histories(
     ws: aiohttp.ClientWebSocketResponse,
     instruments: list[dict],
 ) -> tuple[dict[str, dict[int, list[dict[str, float]]]], dict[str, str]]:
-    """Load M5 execution and M30 structure candles for each enabled market."""
+    """Load enough M5 candles to reconstruct the previous complete Lagos day."""
     pending: dict[int, tuple[str, int]] = {}
     histories: dict[str, dict[int, list[dict[str, float]]]] = {}
     errors: dict[str, str] = {}
     for instrument in instruments:
         symbol = str(instrument["symbol"])
-        requested_m5 = min(1000, max(120, int(instrument.get("lookback_candles") or 120)))
-        requests = (
-            (EXECUTION_TIMEFRAME_SECONDS, requested_m5),
-            (STRUCTURE_TIMEFRAME_SECONDS, max(STRUCTURE_LOOKBACK_CANDLES + 8, min(120, (requested_m5 + 5) // 6))),
-        )
+        requests = ((EXECUTION_TIMEFRAME_SECONDS, 1000),)
         for timeframe, count in requests:
             req_id = secrets.randbelow(1_000_000_000) + 1
             while req_id in pending:
@@ -871,7 +706,7 @@ async def market_stream(
     state_by_id: dict[int, dict],
     open_trades_by_symbol: dict[str, list[dict]],
 ) -> None:
-    """Monitor M30 structure and confirm actionable reversals on closed M5 candles."""
+    """Monitor prior-day range reactions and M5 breakout retests on closed candles."""
     diagnostics: dict[str, dict[str, int]] = {}
 
     def count_diagnostic(symbol: str, reason: str) -> None:
@@ -885,7 +720,7 @@ async def market_stream(
             for counts in diagnostics.values():
                 counts.clear()
             if snapshot:
-                LOG.info("M30/M5 detector diagnostics (last 15 minutes): %s",
+                LOG.info("Previous-day/M5 detector diagnostics (last 15 minutes): %s",
                          json.dumps(snapshot, sort_keys=True, separators=(",", ":")))
 
     backoff = 2
@@ -917,25 +752,26 @@ async def market_stream(
                 for instrument in candidates:
                     instrument_id, symbol = int(instrument["id"]), str(instrument["symbol"])
                     symbol_history = histories.get(symbol, {})
-                    m5, m30 = symbol_history.get(EXECUTION_TIMEFRAME_SECONDS, []), symbol_history.get(STRUCTURE_TIMEFRAME_SECONDS, [])
-                    error = history_errors.get(f"{symbol}:{EXECUTION_TIMEFRAME_SECONDS}") or history_errors.get(f"{symbol}:{STRUCTURE_TIMEFRAME_SECONDS}")
-                    if error or len(m5) < 20 or len(m30) < STRUCTURE_LOOKBACK_CANDLES + 1:
-                        reason = error or f"Insufficient history: M5={len(m5)}, M30={len(m30)}; need at least 20 and {STRUCTURE_LOOKBACK_CANDLES + 1} candles."
+                    m5 = symbol_history.get(EXECUTION_TIMEFRAME_SECONDS, [])
+                    error = history_errors.get(f"{symbol}:{EXECUTION_TIMEFRAME_SECONDS}")
+                    reference = previous_day_range(m5, int(time.time())) if m5 else None
+                    if error or len(m5) < 20 or reference is None:
+                        reason = error or f"Insufficient M5 history to form yesterday's complete range: {len(m5)} candles returned."
                         state_by_id[instrument_id].update({"status": "error", "last_error": reason[:490]})
                         continue
                     active[symbol] = instrument
                     runtime[symbol] = {
-                        "m5": m5, "m30": m30, "pending_reaction": None,
-                        "structure_key": None, "last_closed_m5_epoch": 0, "sent_slots": set(),
+                        "m5": m5, "range_key": range_key(reference, float(instrument.get("pip_size") or 1e-8)),
+                        "last_closed_m5_epoch": 0, "sent_slots": set(),
                     }
                 if not active:
-                    raise RuntimeError("No enabled instruments returned sufficient M5 and M30 candle history.")
+                    raise RuntimeError("No enabled instruments returned enough M5 history for the previous-day range.")
 
                 await ws.send_json({
                     "ticks": list(active.keys()), "subscribe": 1,
                     "req_id": secrets.randbelow(1_000_000_000) + 1,
                 })
-                LOG.info("M30 structure + M5 execution active for %d of %d enabled instruments", len(active), len(candidates))
+                LOG.info("Previous-day range + M5 execution active for %d of %d enabled instruments", len(active), len(candidates))
                 backoff = 2
                 signal_tasks: set[asyncio.Task] = set()
 
@@ -951,7 +787,7 @@ async def market_stream(
                         LOG.info("Ignoring non-actionable M5 confirmation: symbol=%s reason=%s",
                                  instrument["symbol"], resolved)
                         return False
-                    task = asyncio.create_task(emit_signal(api, instrument, key, setup))
+                    task = asyncio.create_task(emit_signal(api, instrument, key, setup, open_trades_by_symbol))
                     signal_tasks.add(task)
                     task.add_done_callback(signal_tasks.discard)
                     task.add_done_callback(log_signal_failure)
@@ -988,196 +824,111 @@ async def market_stream(
                                 "price_time": mysql_datetime(epoch),
                                 "last_error": "Deriv tick timestamp is outside the live freshness window.",
                             })
-                            runtime[symbol]["pending_reaction"] = None
                             continue
 
-                        # Record outcomes only for trades the user explicitly marked executed.
+                        # Track every generated signal from its alert price, independently of user execution.
                         for trade in list(open_trades_by_symbol.get(symbol, [])):
                             bias = str(trade.get("bias") or "").lower()
                             if bias not in ("buyer", "seller"):
                                 continue
                             stop_loss = float(trade.get("stop_loss") or 0)
-                            target_1 = float(trade.get("target_1") or 0)
-                            target_2 = float(trade.get("target_2") or 0)
                             stop_reached = price <= stop_loss if bias == "buyer" else price >= stop_loss
                             if stop_reached:
                                 try:
-                                    completed, _ = await record_trade_outcome(api, trade, "stop_hit", price)
+                                    completed, _ = await record_trade_outcome(api, trade, "stop_hit", stop_loss)
                                     if completed and trade in open_trades_by_symbol.get(symbol, []):
                                         open_trades_by_symbol[symbol].remove(trade)
                                 except Exception:
                                     LOG.exception("Could not record stop outcome for signal %s", trade.get("signal_id"))
                                 continue
-                            target_1_reached = price >= target_1 if bias == "buyer" else price <= target_1
-                            target_2_reached = price >= target_2 if bias == "buyer" else price <= target_2
-                            if target_1_reached and not bool(trade.get("target_1_hit")):
+                            for target_number in (1, 2, 3):
+                                if bool(trade.get(f"target_{target_number}_hit")):
+                                    continue
+                                target = float(trade.get(f"target_{target_number}") or 0)
+                                reached = price >= target if bias == "buyer" else price <= target
+                                if not reached:
+                                    break
                                 try:
-                                    completed, _ = await record_trade_outcome(api, trade, "target_1_hit", price)
+                                    completed, _ = await record_trade_outcome(
+                                        api, trade, f"target_{target_number}_hit", target,
+                                    )
                                     if completed:
-                                        trade["target_1_hit"] = True
-                                except Exception:
-                                    LOG.exception("Could not record target 1 outcome for signal %s", trade.get("signal_id"))
-                            if target_2_reached and bool(trade.get("target_1_hit")):
-                                try:
-                                    completed, _ = await record_trade_outcome(api, trade, "target_2_hit", price)
-                                    if completed and trade in open_trades_by_symbol.get(symbol, []):
+                                        trade[f"target_{target_number}_hit"] = True
+                                    else:
+                                        break
+                                    if target_number == 3 and trade in open_trades_by_symbol.get(symbol, []):
                                         open_trades_by_symbol[symbol].remove(trade)
                                 except Exception:
-                                    LOG.exception("Could not record target 2 outcome for signal %s", trade.get("signal_id"))
+                                    LOG.exception("Could not record target %d outcome for signal %s", target_number, trade.get("signal_id"))
+                                    break
 
                         track = runtime[symbol]
                         track["m5"], closed_m5, gap_m5 = update_live_candle(
-                            track["m5"], price, epoch, EXECUTION_TIMEFRAME_SECONDS, 240
+                            track["m5"], price, epoch, EXECUTION_TIMEFRAME_SECONDS, 1000
                         )
-                        track["m30"], _, gap_m30 = update_live_candle(
-                            track["m30"], price, epoch, STRUCTURE_TIMEFRAME_SECONDS, 100
-                        )
-                        major = analyze_major_structure(
-                            track["m30"], price, int(instrument.get("swing_strength") or 3),
-                            effective_zone_atr_multiplier(instrument.get("zone_atr_multiplier")),
-                        )
+                        reference = previous_day_range(track["m5"], epoch)
+                        track = runtime[symbol]
+                        if reference is None:
+                            state_by_id[instrument_id].update({
+                                "instrument_id": instrument_id, "symbol": symbol, "status": "connected",
+                                "price": price, "price_time": mysql_datetime(epoch), "last_tick_epoch": epoch,
+                                "bias": "neutral", "bias_reason": "Waiting for a complete previous Lagos trading-day M5 range.",
+                                "major_high": None, "major_low": None, "upper_zone": None, "lower_zone": None,
+                                "previous_day_open": None, "previous_day_close": None, "reference_day": None,
+                                "atr": None, "last_error": "Previous-day range is not available from the returned M5 history.",
+                            })
+                            continue
+
+                        key = range_key(reference, float(instrument.get("pip_size") or 1e-8))
+                        if key != track["range_key"]:
+                            track["range_key"] = key
+                            track["sent_slots"] = set()
+                        midpoint = float(reference["midpoint"])
+                        area_bias = "buyer" if price <= midpoint else "seller"
+                        atr = m5_atr(track["m5"])
                         state_by_id[instrument_id].update({
                             "instrument_id": instrument_id, "symbol": symbol, "status": "connected",
                             "price": price, "price_time": mysql_datetime(epoch), "last_tick_epoch": epoch,
-                            "bias": major["bias"], "bias_reason": major["reason"],
-                            "major_high": major["major_high"], "major_low": major["major_low"],
-                            "upper_zone": major["upper_zone"], "lower_zone": major["lower_zone"],
-                            "atr": major["atr"], "last_error": None,
+                            "bias": area_bias,
+                            "bias_reason": f"Yesterday's {reference['date']} range; watching the {'lower' if area_bias == 'buyer' else 'upper'} half for M5 confirmation.",
+                            "major_high": reference["high"], "major_low": reference["low"],
+                            "upper_zone": midpoint, "lower_zone": midpoint,
+                            "previous_day_open": reference["open"], "previous_day_close": reference["close"],
+                            "reference_day": reference["date"], "atr": atr or None, "last_error": None,
                         })
                         if closed_m5 is None or int(closed_m5["epoch"]) <= track["last_closed_m5_epoch"]:
                             continue
                         track["last_closed_m5_epoch"] = int(closed_m5["epoch"])
                         count_diagnostic(symbol, "closed_m5_bars")
-                        if gap_m5 or gap_m30:
-                            count_diagnostic(symbol, "candle_gap_reset")
-                            track["pending_reaction"] = None
+                        if gap_m5:
+                            count_diagnostic(symbol, "m5_candle_gap_reset")
                             continue
-                        major_high, major_low = major.get("major_high"), major.get("major_low")
-                        if major_high is None or major_low is None or major.get("atr") is None:
-                            count_diagnostic(symbol, "waiting_for_m30_structure")
-                            track["pending_reaction"] = None
-                            continue
-                        major_high, major_low = float(major_high), float(major_low)
-                        range_key = structure_key("M30", major_high, major_low, float(instrument.get("pip_size") or 1e-8))
-                        if range_key != track["structure_key"]:
-                            track["structure_key"] = range_key
-                            track["pending_reaction"] = None
-                            track["sent_slots"] = set()
-                        if len(track["sent_slots"]) > 96:
-                            track["sent_slots"].clear()
-
-                        m5_closed = track["m5"][:-1]
-                        execution = analyze(track["m5"], price, 2, 0.25)
-                        atr = float(execution.get("atr") or 0)
-                        if atr <= 0:
-                            atr = float(major["atr"]) * 0.15
+                        closed_bars = track["m5"][:-1]
+                        atr = m5_atr(track["m5"])
                         if atr <= 0:
                             count_diagnostic(symbol, "invalid_m5_atr")
-                            track["pending_reaction"] = None
                             continue
-                        pois = find_m30_pois(
-                            track["m30"], major,
-                            effective_zone_atr_multiplier(instrument.get("zone_atr_multiplier")),
-                        )
-                        if not pois:
-                            count_diagnostic(symbol, "no_m30_poi")
-                            track["pending_reaction"] = None
-                            continue
-
-                        bar = closed_m5
-                        current_bar = closed_m5[-1]
-                        recent_bars = closed_m5[-3:]
-                        patterns_by_bias = {
-                            side: candle_patterns(recent_bars, side) for side in ("buyer", "seller")
-                        }
                         candidates_now = []
-                        for poi in pois:
-                            side = str(poi["bias"])
-                            touched = any(
-                                float(item["low"]) <= float(poi["high"])
-                                and float(item["high"]) >= float(poi["low"])
-                                for item in recent_bars
-                            )
-                            if touched and patterns_by_bias[side]:
-                                candidates_now.append(poi)
-                        # Reversal at a POI is eligible in range markets too; the M30 bias remains visible
-                        # context, while the M5 close decides the entry direction.
-                        swept_buyer = float(current_bar["low"]) < major_low and float(current_bar["close"]) > major_low
-                        swept_seller = float(current_bar["high"]) > major_high and float(current_bar["close"]) < major_high
-                        pending = track["pending_reaction"]
-                        if pending:
-                            pending["bars_waited"] += 1
-                            side = pending["bias"]
-                            invalidated = (
-                                float(current_bar["close"]) < pending["poi_low"] - atr * 0.10
-                                if side == "buyer" else
-                                float(current_bar["close"]) > pending["poi_high"] + atr * 0.10
-                            )
-                            if invalidated or pending["structure_key"] != range_key:
-                                count_diagnostic(symbol, "pending_reaction_invalidated")
-                                track["pending_reaction"] = None
-                                pending = None
-                            else:
-                                if any(float(item["low"]) <= pending["poi_high"] and float(item["high"]) >= pending["poi_low"] for item in recent_bars):
-                                    pending["patterns"] = sorted(set(pending["patterns"] + patterns_by_bias[side]))
-                                    pending["swept"] = pending["swept"] or (swept_buyer if side == "buyer" else swept_seller)
-                                    if pending["patterns"] or pending["swept"]:
-                                        pending["trigger_high"] = float(current_bar["high"])
-                                        pending["trigger_low"] = float(current_bar["low"])
-                                confirmed = (
-                                    float(current_bar["close"]) > float(pending["trigger_high"])
-                                    and float(current_bar["close"]) > float(current_bar["open"])
-                                    if side == "buyer" else
-                                    float(current_bar["close"]) < float(pending["trigger_low"])
-                                    and float(current_bar["close"]) < float(current_bar["open"])
-                                )
-                                if confirmed:
-                                    reaction_level = float(pending["trigger_high"] if side == "buyer" else pending["trigger_low"])
-                                    setup = make_trade_setup(
-                                        side, major_high, major_low, float(pending["poi_low"]),
-                                        float(pending["poi_high"]), atr, float(current_bar["close"]),
-                                        EXECUTION_TIMEFRAME_SECONDS, pending["patterns"], pending["swept"],
-                                        str(pending["source"]), reaction_level,
-                                        diagnostics=diagnostics.setdefault(symbol, {}),
-                                    )
-                                    slot = f"{range_key}:{side}:{pending['source']}:{int(current_bar['epoch']) // 3600}"
-                                    track["pending_reaction"] = None
-                                    if setup and slot not in track["sent_slots"]:
-                                        if queue_signal(instrument, slot, setup, price):
-                                            track["sent_slots"].add(slot)
-                                            count_diagnostic(symbol, "setup_queued")
-                                        else:
-                                            count_diagnostic(symbol, "setup_rejected_as_stale")
-                                    elif slot in track["sent_slots"]:
-                                        count_diagnostic(symbol, "hourly_poi_deduplicated")
-                                    continue
-                                if pending["bars_waited"] >= 3:
-                                    count_diagnostic(symbol, "m5_reaction_expired")
-                                    track["pending_reaction"] = None
-                                    pending = None
-                                else:
-                                    count_diagnostic(symbol, "awaiting_later_m5_close")
-                                    continue
-
+                        for side in ("buyer", "seller"):
+                            for kind in ("breakout_retest_continuation", "failed_breakout_reversal", "range_rejection"):
+                                setup = make_previous_day_setup(side, kind, reference, closed_bars, atr)
+                                if setup:
+                                    candidates_now.append(setup)
                         if not candidates_now:
-                            count_diagnostic(symbol, "no_confirmed_m5_reversal_at_poi")
+                            count_diagnostic(symbol, "no_previous_day_m5_confirmation")
                             continue
-                        current_open, current_close = float(current_bar["open"]), float(current_bar["close"])
-                        candidates_now.sort(key=lambda poi: (-int(poi.get("quality", 0)), abs((float(poi["low"]) + float(poi["high"])) / 2 - current_close)))
-                        poi = candidates_now[0]
-                        side = str(poi["bias"])
-                        favorable_close = current_close > current_open if side == "buyer" else current_close < current_open
-                        swept = swept_buyer if side == "buyer" else swept_seller
-                        if not favorable_close and not swept:
-                            count_diagnostic(symbol, "poi_pattern_without_directional_close")
+                        priority = {"breakout_retest_continuation": 3, "failed_breakout_reversal": 2, "range_rejection": 1}
+                        candidates_now.sort(key=lambda item: (priority.get(str(item["setup_kind"]), 0), int(item["confluence_score"])), reverse=True)
+                        setup = candidates_now[0]
+                        slot = f"{reference['date']}:{setup['bias']}:{setup['setup_kind']}:{int(closed_bars[-1]['epoch'])}"
+                        if slot in track["sent_slots"]:
+                            count_diagnostic(symbol, "m5_bar_deduplicated")
                             continue
-                        track["pending_reaction"] = {
-                            "structure_key": range_key, "bias": side, "source": str(poi["source"]),
-                            "poi_low": float(poi["low"]), "poi_high": float(poi["high"]),
-                            "trigger_high": float(current_bar["high"]), "trigger_low": float(current_bar["low"]),
-                            "bars_waited": 0, "patterns": patterns_by_bias[side], "swept": swept,
-                        }
-                        count_diagnostic(symbol, "m30_poi_m5_reaction_started")
+                        if queue_signal(instrument, slot, setup, price):
+                            track["sent_slots"].add(slot)
+                            count_diagnostic(symbol, f"{setup['setup_kind']}_queued")
+                        else:
+                            count_diagnostic(symbol, "setup_rejected_as_stale")
                 finally:
                     keepalive_task.cancel()
                     diagnostics_task.cancel()
@@ -1192,7 +943,10 @@ async def market_stream(
             await asyncio.sleep(backoff + secrets.randbelow(1000) / 1000)
             backoff = min(backoff * 2, 60)
 
-async def emit_signal(api: Api, instrument: dict, key: str, setup: dict[str, Any]) -> None:
+async def emit_signal(
+    api: Api, instrument: dict, key: str, setup: dict[str, Any],
+    open_trades_by_symbol: dict[str, list[dict]] | None = None,
+) -> None:
     symbol = str(instrument["symbol"])
     dedupe = f"{symbol}:setup_confirmed:{key}"[:190]
     LOG.info("Submitting confirmed setup to Signals API: symbol=%s bias=%s", symbol, setup["bias"])
@@ -1201,7 +955,8 @@ async def emit_signal(api: Api, instrument: dict, key: str, setup: dict[str, Any
         "price": f"{setup['price']:.10f}", "zone_price": f"{setup['zone_price']:.10f}",
         "entry_low": f"{setup['entry_low']:.10f}", "entry_high": f"{setup['entry_high']:.10f}",
         "stop_loss": f"{setup['stop_loss']:.10f}", "target_1": f"{setup['target_1']:.10f}",
-        "target_2": f"{setup['target_2']:.10f}", "risk_reward": f"{setup['risk_reward']:.4f}",
+        "target_2": f"{setup['target_2']:.10f}", "target_3": f"{setup['target_3']:.10f}",
+        "risk_reward": f"{setup['risk_reward']:.4f}",
         "confluence_score": setup["confluence_score"], "evidence_groups": setup["evidence_groups"],
         "timeframe_seconds": setup["timeframe_seconds"],
         "entry_tolerance": f"{setup['entry_tolerance']:.10f}",
@@ -1211,8 +966,19 @@ async def emit_signal(api: Api, instrument: dict, key: str, setup: dict[str, Any
         LOG.info("Confirmed setup skipped by Signals API: symbol=%s reason=%s", symbol, result["skipped"])
         return
     if result.get("signal_id"):
-        LOG.info("Confirmed setup saved: signal_id=%s symbol=%s", result["signal_id"], symbol)
-        await deliver_push(api, int(result["signal_id"]), int(instrument["id"]), setup["message"], str(instrument["display_name"]))
+        signal_id = int(result["signal_id"])
+        LOG.info("Confirmed setup saved: signal_id=%s symbol=%s", signal_id, symbol)
+        if open_trades_by_symbol is not None:
+            tracked = {
+                "signal_id": signal_id, "symbol": symbol, "bias": setup["bias"],
+                "stop_loss": setup["stop_loss"], "target_1": setup["target_1"],
+                "target_2": setup["target_2"], "target_3": setup["target_3"],
+                "target_1_hit": False, "target_2_hit": False, "target_3_hit": False,
+            }
+            trades = open_trades_by_symbol.setdefault(symbol, [])
+            if not any(int(item.get("signal_id") or 0) == signal_id for item in trades):
+                trades.append(tracked)
+        await deliver_push(api, signal_id, int(instrument["id"]), setup["message"], str(instrument["display_name"]))
     else:
         LOG.warning("Signals API did not return a signal ID for confirmed setup: symbol=%s", symbol)
 
@@ -1242,8 +1008,6 @@ async def monitor_loop(run_seconds: int = 85800) -> None:
                     manifest = await api.request("worker_manifest")
                     configured = {int(item["id"]): item for item in manifest.get("instruments", [])}
                     stream_items = list(configured.values())
-                    for item in stream_items:
-                        item["zone_atr_multiplier"] = effective_zone_atr_multiplier(item.get("zone_atr_multiplier"))
                     new_signature = json.dumps(stream_items, sort_keys=True, separators=(",", ":"))
                     if new_signature != stream_signature:
                         if stream_task:
@@ -1251,8 +1015,8 @@ async def monitor_loop(run_seconds: int = 85800) -> None:
                             await asyncio.gather(stream_task, return_exceptions=True)
                             stream_task = None
                         stream_signature = new_signature
-                        LOG.info("M30 major-high/low structure + M5 closed-candle execution active for %d markets", len(stream_items))
-                        LOG.info("POI sources: M30 extremes, displacement-backed order blocks, and unfilled fair value gaps; signals are entry-band and freshness gated")
+                        LOG.info("Previous-day high/low range + M5 closed-candle execution active for %d markets", len(stream_items))
+                        LOG.info("Setups: lower-half buyer reactions, upper-half seller reactions, failed breaks, and confirmed M5 breakout retests")
                         if stream_items:
                             stream_task = asyncio.create_task(
                                 market_stream(session, api, stream_items, states, open_trades_by_symbol),
@@ -1270,12 +1034,13 @@ async def monitor_loop(run_seconds: int = 85800) -> None:
                     for trade in trade_result.get("trades", []):
                         symbol = str(trade.get("symbol") or "")
                         if symbol:
-                            trade["target_1_hit"] = bool(int(trade.get("target_1_hit") or 0))
+                            for target_number in (1, 2, 3):
+                                trade[f"target_{target_number}_hit"] = bool(int(trade.get(f"target_{target_number}_hit") or 0))
                             refreshed.setdefault(symbol, []).append(trade)
                     open_trades_by_symbol.clear()
                     open_trades_by_symbol.update(refreshed)
                 except Exception:
-                    LOG.exception("Could not refresh open user-marked trades")
+                    LOG.exception("Could not refresh automatically tracked signal outcomes")
 
             if now - last_event_flush > 10 and (lifecycle_flush_task is None or lifecycle_flush_task.done()):
                 last_event_flush = now
@@ -1299,7 +1064,8 @@ async def monitor_loop(run_seconds: int = 85800) -> None:
                         states[instrument_id] = state
                     payload.append({key: state.get(key) for key in (
                         "instrument_id", "symbol", "status", "price", "price_time", "bias", "bias_reason",
-                        "major_high", "major_low", "upper_zone", "lower_zone", "atr", "last_error",
+                        "major_high", "major_low", "upper_zone", "lower_zone", "previous_day_open",
+                        "previous_day_close", "reference_day", "atr", "last_error",
                     )})
                 if payload:
                     try:
