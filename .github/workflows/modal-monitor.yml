@@ -81,7 +81,7 @@ jobs:
 
       - name: Deploy scheduled monitor
         if: ${{ inputs.task == 'deploy_monitor' || inputs.task == 'configure_vapid' }}
-        run: modal deploy modal/monitor.py
+        run: modal deploy modal/monitor.py --strategy recreate
 
       - name: Configure the public key in Pinky Signals
         if: ${{ inputs.task == 'configure_vapid' }}
@@ -95,6 +95,6 @@ jobs:
           PINKY_TEST_USER_ID: ${{ inputs.test_user_id }}
         run: modal run modal/monitor.py --test-user-id "$PINKY_TEST_USER_ID"
 
-      - name: Start the first monitor run
-        if: ${{ inputs.task == 'deploy_monitor' }}
-        run: modal run modal/monitor.py
+      - name: Ensure one deployed monitor run
+        if: ${{ inputs.task == 'deploy_monitor' || inputs.task == 'configure_vapid' }}
+        run: python modal/start_monitor.py
