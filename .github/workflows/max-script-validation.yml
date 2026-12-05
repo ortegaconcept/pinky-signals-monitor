@@ -1,0 +1,67 @@
+name: MAX SCRIPT candidate validation
+
+on:
+  workflow_dispatch:
+    inputs:
+      period_days:
+        description: Deriv M5 history window (30–59 days)
+        required: true
+        default: "59"
+        type: string
+      development_days:
+        description: Initial development period; the remaining dates are holdout
+        required: true
+        default: "42"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pinky-max-script-validation-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+      MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+      MODAL_ENVIRONMENT: main
+    steps:
+      - name: Check out selected research branch
+        uses: actions/checkout@v6
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install project dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r modal/requirements.txt
+
+      - name: Confirm Modal credentials are present
+        run: |
+          test -n "$MODAL_TOKEN_ID"
+          test -n "$MODAL_TOKEN_SECRET"
+
+      - name: Run isolated strategy checks
+        run: python -m unittest discover -s modal -p 'test_max_candidate.py' -v
+
+      - name: Run historical backtest in isolated Modal app
+        run: >-
+          modal run modal/max_candidate_backtest.py
+          --period-days "${{ inputs.period_days }}"
+          --development-days "${{ inputs.development_days }}"
+
+      - name: Upload validation report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: max-script-validation
+          path: .max-script-validation/
+          if-no-files-found: warn
+          retention-days: 30
