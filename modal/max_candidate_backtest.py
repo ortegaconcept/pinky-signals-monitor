@@ -61,7 +61,11 @@ HANDOVER_CATALOGUE = [
 ]
 
 app = modal.App(APP_NAME)
-image = modal.Image.debian_slim(python_version="3.12").pip_install("aiohttp>=3.10,<4")
+image = (
+    modal.Image.debian_slim(python_version="3.12")
+    .pip_install("aiohttp>=3.10,<4")
+    .add_local_python_source("max_candidate_strategy")
+)
 monitor_secret = modal.Secret.from_name("pinky-signals-monitor")
 
 
