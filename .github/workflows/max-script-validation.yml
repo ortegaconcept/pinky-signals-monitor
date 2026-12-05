@@ -29,9 +29,12 @@ jobs:
       MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
       MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
       MODAL_ENVIRONMENT: main
+      MAX_VALIDATION_OUTPUT: max-script-validation-output
     steps:
-      - name: Check out selected research branch
+      - name: Check out pinned validation candidate
         uses: actions/checkout@v6
+        with:
+          ref: 918af5c762a832960d43deb679445574d6c873f8
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -62,6 +65,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: max-script-validation
-          path: .max-script-validation/
-          if-no-files-found: warn
+          path: max-script-validation-output/
+          if-no-files-found: error
           retention-days: 30
